@@ -1,11 +1,15 @@
 <!-- Plugin Configuration File. Read more: https://plugins.jetbrains.com/docs/intellij/plugin-configuration-file.html -->
 <idea-plugin>
     <id>org.jetbrains.plugins.template</id>
-    <name>IntelliJ Platform Plugin Template</name>
-    <vendor>JetBrains</vendor>
+    <name>Agent Squad Monitor</name>
+    <vendor>AgentMonitor</vendor>
     <description><![CDATA[
-        <p><b>IntelliJ Platform Plugin Template</b> is a repository that provides a pure template to make it easier to create a new plugin project.</p>
-        <p>The main goal of this template is to speed up the setup phase of plugin development for both new and experienced developers by preconfiguring the project scaffold and CI, linking to the proper documentation pages, and keeping everything organized.</p>
+        <p><b>Agent Squad Monitor</b> observes and orchestrates multi-agent workflows powered by Google Antigravity (<code>agy</code>) directly inside Android Studio and IntelliJ Platform IDEs.</p>
+        <ul>
+            <li>Embedded local HTTP event server (<code>127.0.0.1:18923</code> or auto-assigned port synced to <code>.agents/plugin-port</code>).</li>
+            <li>One-click <code>.agents/</code> workspace bootstrapping (Manager, Dev-UI, Dev-Function, Test-Agent, lifecycle hooks).</li>
+            <li>Live color-coded Squad Dashboard with timeline logs, CLI output streaming, and instant navigation to modified files.</li>
+        </ul>
     ]]></description>
 
     <depends>com.intellij.modules.platform</depends>
@@ -13,7 +17,26 @@
     <resource-bundle>messages.MyBundle</resource-bundle>
 
     <extensions defaultExtensionNs="com.intellij">
+        <!-- Template sample extensions preserved -->
         <toolWindow factoryClass="org.jetbrains.plugins.template.toolWindow.MyToolWindowFactory" id="MyToolWindow"/>
         <postStartupActivity implementation="org.jetbrains.plugins.template.startup.MyProjectActivity" />
+
+        <!-- Agent Squad Monitor services, startup activity, settings & tool window -->
+        <projectService serviceImplementation="com.agentmonitor.plugin.service.AgentMonitorSettings"/>
+        <projectService serviceImplementation="com.agentmonitor.plugin.service.AgentMonitorProjectService"/>
+        <postStartupActivity implementation="com.agentmonitor.plugin.service.AgentMonitorStartupActivity"/>
+
+        <toolWindow
+            id="Agent Squad Monitor"
+            anchor="right"
+            factoryClass="com.agentmonitor.plugin.ui.AgentMonitorToolWindowFactory"
+            icon="AllIcons.Nodes.Services"/>
+
+        <projectConfigurable
+            parentId="tools"
+            instance="com.agentmonitor.plugin.ui.AgentMonitorConfigurable"
+            id="com.agentmonitor.plugin.settings"
+            displayName="Agent Squad Monitor"
+            nonDefaultProject="true"/>
     </extensions>
 </idea-plugin>

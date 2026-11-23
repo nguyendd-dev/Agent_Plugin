@@ -5,3 +5,7 @@
 .kotlin
 build
 out
+
+# Agent Squad Monitor runtime files
+.agents/plugin-port
+.agents/.session-map.json
