@@ -23,13 +23,18 @@ object WorkspaceAgentInitializer {
     const val AGENTS_IGNORE_COMMENT = "# Agents config"
     const val AGENTS_IGNORE_ENTRY = ".agents/"
     const val TEMPLATE_VERSION_IGNORE_ENTRY = ".agents/.template-version"
-    const val CURRENT_TEMPLATE_VERSION = "2026.11.25-v8"
+    const val CURRENT_TEMPLATE_VERSION = "2026.11.25-v10"
 
     val BUNDLED_TEMPLATE_PATHS: List<String> = listOf(
         "agents/manager.md",
         "agents/dev-ui.md",
         "agents/dev-function.md",
         "agents/test-agent.md",
+        "skills/android-ui-ux-reskin/SKILL.md",
+        "skills/android-project-scout/SKILL.md",
+        "skills/android-project-scout/scripts/scout_android.py",
+        "skills/android-qa-verification/SKILL.md",
+        "skills/android-qa-verification/scripts/run_android_checks.py",
         "hooks.json",
         "notify_plugin.py",
     )
@@ -215,14 +220,14 @@ object WorkspaceAgentInitializer {
                     content.contains("# Dev-UI Subagent") ||
                     content.contains("# Dev-Function Subagent") ||
                     content.contains("# Test-Agent Subagent") ||
+                    content.contains("# Android UI/UX & Safe Reskin Runbook") ||
                     content.contains("agent-squad-monitor") ||
                     content.contains("Antigravity Lifecycle Hook & CLI Bridge")
-            val alreadyLatestV8 = content.contains("Logic & Architecture Sharding Strategy") ||
-                content.contains("Stay Strictly Within Your Assigned Logic Shard") ||
-                content.contains("Parallel Sharding & File Isolation Rules") ||
-                content.contains("Three-Tier Verification Workflow") ||
+            val alreadyLatestV10 = content.contains("android-project-scout") ||
+                content.contains("android-qa-verification") ||
+                content.contains("# Android UI/UX & Safe Reskin Runbook") ||
                 content.contains("awaiting_subagents")
-            isOurGeneratedFile && !alreadyLatestV8
+            isOurGeneratedFile && !alreadyLatestV10
         } catch (_: Exception) {
             false
         }

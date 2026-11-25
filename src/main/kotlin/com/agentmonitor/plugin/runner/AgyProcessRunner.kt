@@ -110,20 +110,43 @@ class AgyProcessRunner(
 
         try {
             val handler = KillableColoredProcessHandler(cmd)
+            val stdoutBuffer = StringBuilder()
+            val stderrBuffer = StringBuilder()
+
+            fun flushLines(buffer: StringBuilder, chunk: String, isStderr: Boolean, forceAll: Boolean = false) {
+                synchronized(buffer) {
+                    buffer.append(chunk)
+                    while (true) {
+                        val nlIndex = buffer.indexOf("\n")
+                        if (nlIndex < 0) break
+                        val line = buffer.substring(0, nlIndex).trimEnd('\r')
+                        buffer.delete(0, nlIndex + 1)
+                        if (line.isNotBlank()) {
+                            onOutputLine(line, isStderr)
+                        }
+                    }
+                    if (forceAll && buffer.isNotEmpty()) {
+                        val remainder = buffer.toString().trimEnd('\r')
+                        buffer.clear()
+                        if (remainder.isNotBlank()) {
+                            onOutputLine(remainder, isStderr)
+                        }
+                    }
+                }
+            }
+
             handler.addProcessListener(object : ProcessListener {
                 override fun onTextAvailable(event: ProcessEvent, outputType: Key<*>) {
                     if (outputType == ProcessOutputTypes.SYSTEM) return
                     val cleanText = ansiRegex.replace(event.text, "")
                     val isStderr = outputType == ProcessOutputTypes.STDERR
-                    cleanText.lineSequence()
-                        .map { it.trimEnd('\r') }
-                        .filter { it.isNotBlank() }
-                        .forEach { line ->
-                            onOutputLine(line, isStderr)
-                        }
+                    val targetBuffer = if (isStderr) stderrBuffer else stdoutBuffer
+                    flushLines(targetBuffer, cleanText, isStderr, forceAll = false)
                 }
 
                 override fun processTerminated(event: ProcessEvent) {
+                    flushLines(stdoutBuffer, "", isStderr = false, forceAll = true)
+                    flushLines(stderrBuffer, "", isStderr = true, forceAll = true)
                     synchronized(this@AgyProcessRunner) {
                         if (activeHandler === handler) {
                             activeHandler = null

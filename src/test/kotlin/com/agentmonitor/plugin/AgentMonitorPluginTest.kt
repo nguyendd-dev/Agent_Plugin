@@ -110,9 +110,9 @@ class AgentMonitorPluginTest : BasePlatformTestCase() {
             val gitignore = tempProject.resolve(".gitignore")
             Files.writeString(gitignore, "build/\n.gradle/\n", StandardCharsets.UTF_8)
 
-            // First initialization creates all 6 files + plugin-port + .gitignore entry
+            // First initialization creates all 11 files + plugin-port + .gitignore entry
             val first = WorkspaceAgentInitializer.initializeDirectory(tempProject, 18923)
-            assertEquals(6, first.createdFiles.size)
+            assertEquals(11, first.createdFiles.size)
             assertEquals(0, first.skippedExistingFiles.size)
             assertTrue(first.gitignoreUpdated)
             assertEquals("18923", Files.readString(tempProject.resolve(".agents/plugin-port")).trim())
@@ -128,7 +128,7 @@ class AgentMonitorPluginTest : BasePlatformTestCase() {
             // Second initialization with a new port MUST NOT overwrite existing files, MUST update plugin-port
             val second = WorkspaceAgentInitializer.initializeDirectory(tempProject, 29999)
             assertEquals(0, second.createdFiles.size)
-            assertEquals(6, second.skippedExistingFiles.size)
+            assertEquals(11, second.skippedExistingFiles.size)
             assertFalse("Should not duplicate .gitignore entry", second.gitignoreUpdated)
             assertEquals(customContent, Files.readString(managerMd, StandardCharsets.UTF_8))
             assertEquals("29999", Files.readString(tempProject.resolve(".agents/plugin-port")).trim())
