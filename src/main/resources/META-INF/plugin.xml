@@ -1,6 +1,6 @@
 <!-- Plugin Configuration File. Read more: https://plugins.jetbrains.com/docs/intellij/plugin-configuration-file.html -->
 <idea-plugin>
-    <id>org.jetbrains.plugins.template</id>
+    <id>com.github.nguyendddev.agentplugin</id>
     <name>Agent Squad Monitor</name>
     <vendor>AgentMonitor</vendor>
     <description><![CDATA[
@@ -18,8 +18,8 @@
 
     <extensions defaultExtensionNs="com.intellij">
         <!-- Template sample extensions preserved -->
-        <toolWindow factoryClass="org.jetbrains.plugins.template.toolWindow.MyToolWindowFactory" id="MyToolWindow"/>
-        <postStartupActivity implementation="org.jetbrains.plugins.template.startup.MyProjectActivity" />
+        <toolWindow factoryClass="com.github.nguyendddev.agentplugin.toolWindow.MyToolWindowFactory" id="MyToolWindow"/>
+        <postStartupActivity implementation="com.github.nguyendddev.agentplugin.startup.MyProjectActivity" />
 
         <!-- Agent Squad Monitor services, startup activity, settings & tool window -->
         <projectService serviceImplementation="com.agentmonitor.plugin.service.AgentMonitorSettings"/>
