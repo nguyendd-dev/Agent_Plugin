@@ -22,6 +22,9 @@ data class AgyLaunchRequest(
     val figmaNodeId: String = "",
     val targetScreenOrClass: String = "",
     val customPrompt: String = "",
+    val autoApproveTools: Boolean = true,
+    val continueSession: Boolean = false,
+    val resumeConversationId: String = "",
 )
 
 /**
@@ -66,7 +69,11 @@ class AgyProcessRunner(
             return
         }
 
-        val prompt = buildInitialManagerPrompt(workDir.toPath(), request)
+        val prompt = if (request.continueSession) {
+            buildContinueManagerPrompt(workDir.toPath(), request)
+        } else {
+            buildInitialManagerPrompt(workDir.toPath(), request)
+        }
         val exe = executable.trim().ifEmpty { "agy" }
         val cmd = GeneralCommandLine()
             .withExePath(exe)
@@ -75,14 +82,29 @@ class AgyProcessRunner(
             .withParentEnvironmentType(GeneralCommandLine.ParentEnvironmentType.CONSOLE)
 
         cmd.addParameters("--agent", "manager")
-        if (additionalArgs.isNotBlank()) {
-            cmd.addParameters(ParametersListUtil.parse(additionalArgs))
+        if (request.continueSession) {
+            val convId = request.resumeConversationId.trim()
+            if (convId.isNotEmpty()) {
+                cmd.addParameters("--conversation", convId)
+            } else {
+                cmd.addParameter("--continue")
+            }
+        }
+        val extraParams = if (additionalArgs.isNotBlank()) {
+            ParametersListUtil.parse(additionalArgs)
+        } else {
+            emptyList()
+        }
+        if (request.autoApproveTools && "--dangerously-skip-permissions" !in extraParams) {
+            cmd.addParameter("--dangerously-skip-permissions")
+        }
+        if (extraParams.isNotEmpty()) {
+            cmd.addParameters(extraParams)
         }
         cmd.addParameters("-p", prompt)
 
         cmd.withEnvironment("AGENT_MONITOR_PORT", activeServerPort.toString())
         cmd.withEnvironment("AGENT_MONITOR_URL", "http://127.0.0.1:$activeServerPort/events")
-        cmd.withEnvironment("AGENT_ROLE", "manager")
 
         stoppedByUser.set(false)
 
@@ -113,6 +135,8 @@ class AgyProcessRunner(
 
             activeHandler = handler
             handler.startNotify()
+            // Close stdin immediately so headless `agy -p` never blocks waiting for pipe EOF
+            runCatching { handler.processInput.close() }
             log.info("Started agy process in ${workDir.absolutePath}")
         } catch (e: ExecutionException) {
             log.warn("Failed to launch agy CLI", e)
@@ -138,8 +162,11 @@ class AgyProcessRunner(
     }
 
     companion object {
+        private fun sanitizePathInput(raw: String): String =
+            raw.trim().removeSurrounding("\"").removeSurrounding("'").trim()
+
         private fun relativizeIfInsideProject(projectRoot: Path?, rawPath: String): String {
-            val trimmed = rawPath.trim()
+            val trimmed = sanitizePathInput(rawPath)
             if (trimmed.isEmpty() || projectRoot == null) return trimmed
             return try {
                 val p = Path.of(trimmed)
@@ -165,7 +192,8 @@ class AgyProcessRunner(
 
             return buildString {
                 appendLine("You are the Manager Agent orchestrating the Android Squad (`dev-ui`, `dev-function`, `test-agent`).")
-                appendLine("First, inspect existing project conventions (`AGENTS.md`, `base/` classes, MVVM/UDF patterns, Compose/XML, DI) and strictly follow them.")
+                appendLine("Read `.agents/agents/manager.md` first and follow its workflow strictly (use `Workspace: \"inherit\"` when invoking subagents so live hooks and workspace files stay synced).")
+                appendLine("Also inspect existing project conventions (`AGENTS.md`, `base/` classes, MVVM/UDF patterns, Compose/XML, DI) and strictly follow them.")
 
                 if (normalizedPrd.isNotEmpty()) {
                     appendLine("- PRD Specification File: `$normalizedPrd` — Read this document thoroughly.")
@@ -205,8 +233,42 @@ class AgyProcessRunner(
                 }
 
                 append(
-                    "Lock shared data contracts / `UiState` first, delegate UI work to `dev-ui`, MVVM/business logic to `dev-function`, " +
-                        "and verification to `test-agent`, then integrate and verify a clean build."
+                    "CRITICAL ORCHESTRATION & TOKEN-SAVING RULE: Batch all file reads into a single turn (max 3-5 core files; NEVER read `build/generated/`, " +
+                        "`build/intermediates/`, NEVER run unfiltered `adb logcat`, and NEVER call Figma MCP tools yourself). By Turn #2 or #3 at the latest, " +
+                        "call `invoke_subagent` (`Workspace: \"inherit\"`) in parallel to dispatch `dev-ui` (auto-shard into 2-4 parallel `dev-ui` workers " +
+                        "with disjoint files if UI has >= 4 screens, following the role-tag format in `manager.md`) and/or `dev-function` (auto-shard into 2-3 parallel " +
+                        "`dev-function` workers for Data/Repo vs ViewModels vs Widgets/Services if logic has >= 4 classes), " +
+                        "then 1 consolidated `test-agent` runner. Instruct subagents to return compact <20-line summaries."
+                )
+            }
+        }
+
+        fun buildContinueManagerPrompt(
+            projectRoot: Path?,
+            request: AgyLaunchRequest,
+        ): String {
+            val trimmedCustom = request.customPrompt.trim()
+            val normalizedTarget = relativizeIfInsideProject(projectRoot, request.targetScreenOrClass)
+            val trimmedNodeId = request.figmaNodeId.trim()
+
+            return buildString {
+                appendLine("Resume the interrupted Android Squad orchestration session from where it stopped.")
+                appendLine("1. Inspect the current workspace (`git status` and recently created/modified files) to see what has already been completed and what remains unfinished.")
+                if (normalizedTarget.isNotEmpty()) {
+                    appendLine("2. Active Target Screen / Class / Activity: `$normalizedTarget`.")
+                }
+                if (trimmedNodeId.isNotEmpty()) {
+                    appendLine("3. Active Figma Node ID: `$trimmedNodeId` (normalized: `${trimmedNodeId.replace('-', ':')}`).")
+                }
+                if (trimmedCustom.isNotEmpty()) {
+                    appendLine()
+                    appendLine("Additional User Instructions for Resuming:")
+                    appendLine(trimmedCustom)
+                    appendLine()
+                }
+                append(
+                    "Delegate the remaining UI tasks to `dev-ui`, remaining ViewModel/data tasks to `dev-function`, " +
+                        "and final build/test verification to `test-agent` via `invoke_subagent` (`Workspace: \"inherit\"`), then integrate cleanly."
                 )
             }
         }

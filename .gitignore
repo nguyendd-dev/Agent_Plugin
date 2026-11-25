@@ -9,3 +9,6 @@ out
 # Agent Squad Monitor runtime files
 .agents/plugin-port
 .agents/.session-map.json
+
+# Agents config
+.agents/

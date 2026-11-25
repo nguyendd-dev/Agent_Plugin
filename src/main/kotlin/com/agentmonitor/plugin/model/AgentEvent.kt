@@ -9,6 +9,7 @@ data class AgentEvent(
     val toolName: String = "",
     val filePath: String = "",
     val message: String = "",
+    val conversationId: String = "",
     val timestamp: Long = System.currentTimeMillis(),
 )
 

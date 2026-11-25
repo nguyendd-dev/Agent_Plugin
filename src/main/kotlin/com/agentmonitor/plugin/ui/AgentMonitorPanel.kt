@@ -14,9 +14,11 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.JBColor
 import com.intellij.ui.JBSplitter
 import com.intellij.ui.SimpleTextAttributes
+import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBList
 import com.intellij.ui.components.JBPanel
@@ -50,16 +52,19 @@ import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.ListSelectionModel
 import javax.swing.Timer
+import javax.swing.event.DocumentEvent
 
 /**
  * Main Swing UI for the "Agent Squad Monitor" Tool Window.
- * All UI mutations strictly execute on the Swing Event Dispatch Thread (EDT).
+ * Separates "Full Project (PRD & Figma)" and "Edit Screen / Feature (Target Screen & Node ID)"
+ * into two clear tabs so users can easily switch between building a full app and tweaking a single screen.
  */
 class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPanel>(BorderLayout()), Disposable {
 
     private val monitorService = AgentMonitorProjectService.getInstance(project)
     private val settings = AgentMonitorSettings.getInstance(project)
     private val timeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault())
+    private val nodeIdRegex = Regex("""node-id=([0-9]+[-:][0-9]+)""", RegexOption.IGNORE_CASE)
 
     private val serverStatusLabel = JBLabel()
     private val statusFeedbackLabel = JBLabel().apply {
@@ -67,45 +72,100 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         font = JBUI.Fonts.smallFont()
     }
 
+    // =========================================================================
+    // TAB 1: Full Project / PRD Mode Controls
+    // =========================================================================
     private val prdField = TextFieldWithBrowseButton().apply {
-        (textField as? JBTextField)?.emptyText?.text = "Optional: docs/PRD.md or .pdf (click Browse)"
+        (textField as? JBTextField)?.emptyText?.text = "Select PRD document (.md, .pdf, .txt) — click folder icon to browse"
         text = settings.state.lastPrdPath
         addActionListener { choosePrdFile() }
     }
 
+    private val fullFigmaUrlField = JBTextField().apply {
+        emptyText.text = "https://www.figma.com/design/... (Full app or flow design URL)"
+        text = settings.state.lastFigmaOrNotes
+    }
+
+    private val fullCustomPromptArea = JBTextArea(2, 20).apply {
+        lineWrap = true
+        wrapStyleWord = true
+        font = JBUI.Fonts.label()
+        emptyText.text = "Optional project instructions (leave empty to build automatically from PRD & Figma)"
+        text = settings.state.lastCustomPrompt
+    }
+
+    // =========================================================================
+    // TAB 2: Edit Single Screen / Feature Mode Controls
+    // =========================================================================
     private val targetScreenField = TextFieldWithBrowseButton().apply {
-        (textField as? JBTextField)?.emptyText?.text = "Optional: Screen / Class / Activity / Layout to edit (e.g. AlarmActivity.kt)"
+        (textField as? JBTextField)?.emptyText?.text = "Pick Activity / Fragment / Composable / Layout (e.g. HomeInfoFragment.kt)"
         text = settings.state.lastTargetScreen
         addActionListener { chooseTargetScreenOrClass() }
     }
 
-    private val figmaUrlField = JBTextField().apply {
-        emptyText.text = "https://www.figma.com/design/..."
-        text = settings.state.lastFigmaOrNotes
+    private val useActiveEditorFileButton = JButton("Current File").apply {
+        toolTipText = "Auto-fill with the file currently open in the Android Studio editor"
+        addActionListener { fillFromActiveEditorFile() }
     }
 
-    private val figmaNodeIdField = JBTextField().apply {
-        emptyText.text = "e.g. 124:582"
+    private val screenFigmaNodeIdField = JBTextField().apply {
+        emptyText.text = "e.g. 124:582 or 124-582 (Specific Figma Frame / Component Node ID)"
         text = settings.state.lastFigmaNodeId
-        preferredSize = Dimension(JBUI.scale(125), preferredSize.height)
     }
 
-    private val customPromptArea = JBTextArea(2, 20).apply {
+    private val screenFigmaUrlField = JBTextField().apply {
+        emptyText.text = "https://www.figma.com/design/... (Paste node link to auto-extract Node ID)"
+        text = settings.state.lastFigmaOrNotes
+        document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                val match = nodeIdRegex.find(text)
+                if (match != null && screenFigmaNodeIdField.text.isBlank()) {
+                    screenFigmaNodeIdField.text = match.groupValues[1].replace('-', ':')
+                }
+            }
+        })
+    }
+
+    private val screenEditPromptArea = JBTextArea(2, 20).apply {
         lineWrap = true
         wrapStyleWord = true
         font = JBUI.Fonts.label()
-        emptyText.text = "Optional custom prompt (leave empty to run standard PRD / Figma / Target Screen workflow)"
-        text = settings.state.lastCustomPrompt
+        emptyText.text = "Describe what to change or fix on this screen / feature (UI, logic, or bug fix)..."
+        text = settings.state.lastScreenEditPrompt
     }
 
+    private val modeTabs = JBTabbedPane().apply {
+        addTab("1. Full Project (PRD & Figma)", buildFullProjectTabPanel())
+        addTab("2. Edit Screen / Small Feature", buildSingleScreenTabPanel())
+        selectedIndex = settings.state.lastSelectedModeTab.coerceIn(0, 1)
+        addChangeListener {
+            settings.state.lastSelectedModeTab = selectedIndex
+            // Keep Figma file URL synced for convenience if one tab is blank
+            if (selectedIndex == 1 && screenFigmaUrlField.text.isBlank() && fullFigmaUrlField.text.isNotBlank()) {
+                screenFigmaUrlField.text = fullFigmaUrlField.text
+            } else if (selectedIndex == 0 && fullFigmaUrlField.text.isBlank() && screenFigmaUrlField.text.isNotBlank()) {
+                fullFigmaUrlField.text = screenFigmaUrlField.text
+            }
+            updateStartButtonLabel(monitorService.isProcessRunning)
+        }
+    }
+
+    // =========================================================================
+    // Action Toolbar Buttons
+    // =========================================================================
     private val setupAgentsButton = JButton("Setup .agents/", AllIconsCompat.setupIcon).apply {
-        toolTipText = "Initialize .agents/ squad configs in this project without overwriting existing customized files"
+        toolTipText = "Initialize or update .agents/ squad configs in this project"
         addActionListener { handleSetupAgents() }
     }
 
-    private val startAgyButton = JButton("Start agy", AllIconsCompat.startIcon).apply {
-        toolTipText = "Ensure .agents/ is ready and start `agy` with PRD, Target Screen, Figma & Custom Prompt context"
-        addActionListener { handleStartAgy() }
+    private val startAgyButton = JButton("Start Full Flow", AllIconsCompat.startIcon).apply {
+        toolTipText = "Start a new `agy` squad session using the active tab's inputs"
+        addActionListener { handleStartAgy(continueSession = false) }
+    }
+
+    private val continueButton = JButton("Continue", AllIconsCompat.continueIcon).apply {
+        toolTipText = "Resume the last interrupted/stopped `agy` session (--conversation / --continue)"
+        addActionListener { handleStartAgy(continueSession = true) }
     }
 
     private val stopButton = JButton("Stop", AllIconsCompat.stopIcon).apply {
@@ -119,20 +179,30 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         addActionListener { handleClear() }
     }
 
+    private val autoApproveCheckBox = JBCheckBox("Auto-approve", settings.state.autoApproveTools).apply {
+        toolTipText = "Pass --dangerously-skip-permissions so headless `agy` can call Figma MCP, edit files, and run Gradle"
+        addActionListener {
+            settings.state.autoApproveTools = isSelected
+        }
+    }
+
     private val settingsButton = JButton(AllIconsCompat.settingsIcon).apply {
-        toolTipText = "Configure HTTP Port, agy executable & CLI flags (e.g. --dangerously-skip-permissions)"
+        toolTipText = "Configure HTTP Port, agy executable & CLI flags"
         addActionListener {
             ShowSettingsUtil.getInstance().showSettingsDialog(project, AgentMonitorConfigurable::class.java)
         }
     }
 
+    // =========================================================================
+    // Live Squad Dashboard & Details
+    // =========================================================================
     private val agentListModel = DefaultListModel<AgentState>()
     private val agentList = JBList(agentListModel).apply {
         selectionMode = ListSelectionModel.SINGLE_SELECTION
         cellRenderer = AgentCardCellRenderer()
         emptyText.setText("No active agents yet.")
         emptyText.appendSecondaryText(
-            "Click 'Start agy' or POST test events to /events",
+            "Choose a mode tab above and click Start, or POST test events to /events",
             SimpleTextAttributes.GRAYED_ATTRIBUTES,
             null,
         )
@@ -199,7 +269,6 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
 
     private var selectedAgentId: String? = null
 
-    // 1-second Swing EDT timer to refresh live elapsed duration for RUNNING / WAITING_APPROVAL cards
     private val liveClockTimer = Timer(1000) {
         val hasActive = (0 until agentListModel.size()).any { idx ->
             agentListModel.getElementAt(idx).status.isActive
@@ -213,6 +282,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         border = JBUI.Borders.empty()
         add(buildControlHeader(), BorderLayout.NORTH)
         add(buildMainSplitContent(), BorderLayout.CENTER)
+        updateStartButtonLabel(false)
 
         monitorService.addListener(
             object : AgentMonitorProjectService.Listener {
@@ -240,6 +310,39 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         liveClockTimer.start()
     }
 
+    private fun buildFullProjectTabPanel(): JComponent {
+        val promptScroll = JBScrollPane(fullCustomPromptArea).apply {
+            preferredSize = Dimension(100, JBUI.scale(52))
+            minimumSize = Dimension(100, JBUI.scale(44))
+        }
+        return FormBuilder.createFormBuilder()
+            .addLabeledComponent(JBLabel("PRD Document:"), prdField, 1, false)
+            .addLabeledComponent(JBLabel("Figma File URL:"), fullFigmaUrlField, 1, false)
+            .addLabeledComponent(JBLabel("Custom Prompt:"), promptScroll, 1, false)
+            .panel.apply {
+                border = JBUI.Borders.empty(6, 10, 6, 10)
+            }
+    }
+
+    private fun buildSingleScreenTabPanel(): JComponent {
+        val targetRow = JPanel(BorderLayout(6, 0)).apply {
+            add(targetScreenField, BorderLayout.CENTER)
+            add(useActiveEditorFileButton, BorderLayout.EAST)
+        }
+        val promptScroll = JBScrollPane(screenEditPromptArea).apply {
+            preferredSize = Dimension(100, JBUI.scale(52))
+            minimumSize = Dimension(100, JBUI.scale(44))
+        }
+        return FormBuilder.createFormBuilder()
+            .addLabeledComponent(JBLabel("Target Screen:"), targetRow, 1, false)
+            .addLabeledComponent(JBLabel("Figma Node ID:"), screenFigmaNodeIdField, 1, false)
+            .addLabeledComponent(JBLabel("Figma File URL:"), screenFigmaUrlField, 1, false)
+            .addLabeledComponent(JBLabel("What to Change:"), promptScroll, 1, false)
+            .panel.apply {
+                border = JBUI.Borders.empty(6, 10, 6, 10)
+            }
+    }
+
     private fun buildControlHeader(): JComponent {
         val statusBar = JPanel(BorderLayout(8, 0)).apply {
             border = JBUI.Borders.empty(6, 10, 2, 10)
@@ -247,40 +350,19 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
             add(statusFeedbackLabel, BorderLayout.EAST)
         }
 
-        val figmaNodePanel = JPanel(BorderLayout(4, 0)).apply {
-            add(JBLabel("Node ID:"), BorderLayout.WEST)
-            add(figmaNodeIdField, BorderLayout.CENTER)
-        }
-        val figmaCombinedRow = JPanel(BorderLayout(8, 0)).apply {
-            add(figmaUrlField, BorderLayout.CENTER)
-            add(figmaNodePanel, BorderLayout.EAST)
-        }
-
-        val promptScroll = JBScrollPane(customPromptArea).apply {
-            preferredSize = Dimension(100, JBUI.scale(52))
-            minimumSize = Dimension(100, JBUI.scale(44))
-        }
-
-        val formPanel = FormBuilder.createFormBuilder()
-            .addLabeledComponent(JBLabel("PRD File:"), prdField, 1, false)
-            .addLabeledComponent(JBLabel("Target Screen:"), targetScreenField, 1, false)
-            .addLabeledComponent(JBLabel("Figma URL:"), figmaCombinedRow, 1, false)
-            .addLabeledComponent(JBLabel("Custom Prompt:"), promptScroll, 1, false)
-            .panel.apply {
-                border = JBUI.Borders.empty(4, 10, 4, 10)
-            }
-
         val leftButtons = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
             add(startAgyButton)
+            add(continueButton)
             add(stopButton)
             add(clearButton)
+            add(autoApproveCheckBox)
         }
         val rightButtons = JPanel(FlowLayout(FlowLayout.RIGHT, 6, 0)).apply {
             add(setupAgentsButton)
             add(settingsButton)
         }
         val toolbarRow = JPanel(BorderLayout()).apply {
-            border = JBUI.Borders.empty(2, 6, 8, 6)
+            border = JBUI.Borders.empty(4, 6, 8, 6)
             add(leftButtons, BorderLayout.WEST)
             add(rightButtons, BorderLayout.EAST)
         }
@@ -288,7 +370,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         return JPanel(BorderLayout()).apply {
             border = JBUI.Borders.customLine(JBColor.border(), 0, 0, 1, 0)
             add(statusBar, BorderLayout.NORTH)
-            add(formPanel, BorderLayout.CENTER)
+            add(modeTabs, BorderLayout.CENTER)
             add(toolbarRow, BorderLayout.SOUTH)
         }
     }
@@ -312,6 +394,16 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
             firstComponent = dashboardPane
             secondComponent = detailPane
             dividerWidth = JBUI.scale(5)
+        }
+    }
+
+    private fun updateStartButtonLabel(processRunning: Boolean) {
+        val isScreenMode = modeTabs.selectedIndex == 1
+        startAgyButton.text = when {
+            processRunning && isScreenMode -> "Restart Screen Edit"
+            processRunning -> "Restart Full Flow"
+            isScreenMode -> "Run Screen Edit"
+            else -> "Start Full Flow"
         }
     }
 
@@ -349,6 +441,19 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         }
     }
 
+    private fun fillFromActiveEditorFile() {
+        val selectedFile = FileEditorManager.getInstance(project).selectedFiles.firstOrNull()
+        if (selectedFile == null) {
+            Messages.showInfoMessage(
+                project,
+                "No file is currently open in the Android Studio editor.\nOpen an Activity, Fragment, Composable, or XML layout first, or use the Browse button.",
+                "Agent Squad Monitor",
+            )
+            return
+        }
+        targetScreenField.text = toDisplayPath(selectedFile.path)
+    }
+
     private fun toDisplayPath(chosenPath: String): String {
         val basePath = project.basePath ?: return chosenPath
         return runCatching {
@@ -358,7 +463,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
     }
 
     private fun handleSetupAgents() {
-        val result = monitorService.setupWorkspaceTemplates()
+        var result = monitorService.setupWorkspaceTemplates(overwriteTemplates = false)
         if (result == null) {
             Messages.showWarningDialog(
                 project,
@@ -367,10 +472,24 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
             )
             return
         }
+        if (result.createdFiles.isEmpty() && result.skippedExistingFiles.isNotEmpty()) {
+            val choice = Messages.showYesNoDialog(
+                project,
+                "All `.agents/` files already exist in this project (port synced to ${result.activePort}).\n\n" +
+                    "Do you want to update `.agents/` with the latest templates bundled in the plugin?",
+                "Setup .agents/ Templates",
+                "Update Templates",
+                "Keep Existing",
+                Messages.getQuestionIcon(),
+            )
+            if (choice == Messages.YES) {
+                result = monitorService.setupWorkspaceTemplates(overwriteTemplates = true) ?: return
+            }
+        }
         val summary = buildString {
             append("Synced `.agents/plugin-port` = ${result.activePort}. ")
             if (result.createdFiles.isNotEmpty()) {
-                append("Created ${result.createdFiles.size} template file(s): ${result.createdFiles.joinToString()}. ")
+                append("Updated/created ${result.createdFiles.size} file(s): ${result.createdFiles.joinToString()}. ")
             }
             if (result.skippedExistingFiles.isNotEmpty()) {
                 append("Preserved ${result.skippedExistingFiles.size} existing file(s).")
@@ -380,17 +499,41 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         statusFeedbackLabel.toolTipText = summary
     }
 
-    private fun handleStartAgy() {
-        statusFeedbackLabel.text = "Initializing `.agents/` & launching `agy`..."
-        monitorService.startAgy(
+    private fun handleStartAgy(continueSession: Boolean = false) {
+        val isScreenMode = modeTabs.selectedIndex == 1
+        statusFeedbackLabel.text = when {
+            continueSession -> "Resuming interrupted `agy` session..."
+            isScreenMode -> "Launching targeted screen edit via `agy`..."
+            else -> "Launching full project flow via `agy`..."
+        }
+
+        val request = if (isScreenMode) {
+            val rawNodeInput = screenFigmaNodeIdField.text.trim()
+            val extractedNode = nodeIdRegex.find(rawNodeInput)?.groupValues?.get(1)
+                ?: nodeIdRegex.find(screenFigmaUrlField.text)?.groupValues?.get(1)
+                ?: rawNodeInput
+            AgyLaunchRequest(
+                prdPath = "",
+                figmaUrl = screenFigmaUrlField.text,
+                figmaNodeId = extractedNode,
+                targetScreenOrClass = targetScreenField.text,
+                customPrompt = screenEditPromptArea.text,
+                autoApproveTools = autoApproveCheckBox.isSelected,
+                continueSession = continueSession,
+            )
+        } else {
             AgyLaunchRequest(
                 prdPath = prdField.text,
-                figmaUrl = figmaUrlField.text,
-                figmaNodeId = figmaNodeIdField.text,
-                targetScreenOrClass = targetScreenField.text,
-                customPrompt = customPromptArea.text,
+                figmaUrl = fullFigmaUrlField.text,
+                figmaNodeId = "",
+                targetScreenOrClass = "",
+                customPrompt = fullCustomPromptArea.text,
+                autoApproveTools = autoApproveCheckBox.isSelected,
+                continueSession = continueSession,
             )
-        )
+        }
+
+        monitorService.startAgy(request)
     }
 
     private fun handleClear() {
@@ -416,7 +559,8 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         }
 
         stopButton.isEnabled = processRunning
-        startAgyButton.text = if (processRunning) "Restart agy" else "Start agy"
+        continueButton.isEnabled = !processRunning
+        updateStartButtonLabel(processRunning)
 
         val previousSelection = selectedAgentId ?: agentList.selectedValue?.agentId
         agentListModel.clear()

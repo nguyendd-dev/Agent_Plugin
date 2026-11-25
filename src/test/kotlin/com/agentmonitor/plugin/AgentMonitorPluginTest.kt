@@ -116,7 +116,9 @@ class AgentMonitorPluginTest : BasePlatformTestCase() {
             assertEquals(0, first.skippedExistingFiles.size)
             assertTrue(first.gitignoreUpdated)
             assertEquals("18923", Files.readString(tempProject.resolve(".agents/plugin-port")).trim())
-            assertTrue(Files.readString(gitignore).contains(".agents/plugin-port"))
+            val gitignoreContent = Files.readString(gitignore)
+            assertTrue(gitignoreContent.contains("# Agents config"))
+            assertTrue(gitignoreContent.contains(".agents/"))
 
             // Simulate user customizing manager.md and hooks.json
             val managerMd = tempProject.resolve(".agents/agents/manager.md")

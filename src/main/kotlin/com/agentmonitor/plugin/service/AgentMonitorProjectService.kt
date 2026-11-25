@@ -39,6 +39,7 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
         var startedAt: Long,
         var finishedAt: Long?,
         var updatedAt: Long,
+        var conversationId: String = "",
     ) {
         val logs = ArrayDeque<AgentLogEntry>()
         val modifiedFiles = LinkedHashSet<String>()
@@ -104,34 +105,84 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
         return port
     }
 
-    fun setupWorkspaceTemplates(): WorkspaceAgentInitializer.InitializationResult? {
+    fun setupWorkspaceTemplates(overwriteTemplates: Boolean = false): WorkspaceAgentInitializer.InitializationResult? {
         val port = ensureServerStarted()
         val result = WorkspaceAgentInitializer.initializeWorkspace(
             project = project,
             activePort = port,
             refreshVfs = true,
+            overwriteTemplates = overwriteTemplates,
         )
         notifyListenersOnEdt()
         return result
     }
 
+    private fun cleanPath(raw: String): String =
+        raw.trim().removeSurrounding("\"").removeSurrounding("'").trim()
+
     fun startAgy(request: AgyLaunchRequest) {
+        val cleanRequest = request.copy(
+            prdPath = cleanPath(request.prdPath),
+            targetScreenOrClass = cleanPath(request.targetScreenOrClass),
+            figmaUrl = request.figmaUrl.trim(),
+            figmaNodeId = request.figmaNodeId.trim(),
+            customPrompt = request.customPrompt.trim(),
+        )
         val settings = AgentMonitorSettings.getInstance(project).state
-        settings.lastPrdPath = request.prdPath.trim()
-        settings.lastFigmaOrNotes = request.figmaUrl.trim()
-        settings.lastFigmaNodeId = request.figmaNodeId.trim()
-        settings.lastTargetScreen = request.targetScreenOrClass.trim()
-        settings.lastCustomPrompt = request.customPrompt.trim()
+        if (cleanRequest.targetScreenOrClass.isNotEmpty() || cleanRequest.figmaNodeId.isNotEmpty()) {
+            settings.lastSelectedModeTab = 1
+            settings.lastTargetScreen = cleanRequest.targetScreenOrClass
+            settings.lastFigmaNodeId = cleanRequest.figmaNodeId
+            if (cleanRequest.figmaUrl.isNotEmpty()) {
+                settings.lastFigmaOrNotes = cleanRequest.figmaUrl
+            }
+            settings.lastScreenEditPrompt = cleanRequest.customPrompt
+        } else {
+            settings.lastSelectedModeTab = 0
+            settings.lastPrdPath = cleanRequest.prdPath
+            settings.lastFigmaOrNotes = cleanRequest.figmaUrl
+            settings.lastCustomPrompt = cleanRequest.customPrompt
+        }
+        settings.autoApproveTools = cleanRequest.autoApproveTools
+        if (!cleanRequest.continueSession) {
+            // Starting a brand-new session clears the previous Manager conversation ID until new hooks report it
+            settings.lastManagerConversationId = ""
+        }
+
+        val resolvedConvId = when {
+            !cleanRequest.continueSession -> ""
+            cleanRequest.resumeConversationId.isNotBlank() -> cleanRequest.resumeConversationId
+            settings.lastManagerConversationId.isNotBlank() -> settings.lastManagerConversationId
+            else -> readPersistedConversationId()
+        }
+        val resolvedRequest = if (cleanRequest.continueSession) {
+            cleanRequest.copy(resumeConversationId = resolvedConvId)
+        } else {
+            cleanRequest
+        }
+
+        // Flush project workspace settings immediately so inputs survive sudden power loss / crash
+        ApplicationManager.getApplication()?.invokeLater({
+            if (!project.isDisposed) project.save()
+        }, ModalityState.nonModal())
 
         val port = ensureServerStarted()
         WorkspaceAgentInitializer.initializeWorkspace(
             project = project,
             activePort = port,
             refreshVfs = true,
+            // Preserve .session-map.json when resuming an interrupted conversation!
+            preserveSessionMap = resolvedRequest.continueSession,
         )
 
-        val summaryTask = buildSummaryTask(request)
-        val initialFileRef = request.targetScreenOrClass.trim().ifEmpty { request.prdPath.trim() }
+        val summaryTask = if (resolvedRequest.continueSession) {
+            "Resuming session" +
+                (if (resolvedRequest.resumeConversationId.isNotBlank()) " (${resolvedRequest.resumeConversationId.take(8)})" else " (--continue)") +
+                (if (resolvedRequest.customPrompt.isNotBlank()) " • ${resolvedRequest.customPrompt.lineSequence().first().take(40)}" else "")
+        } else {
+            buildSummaryTask(resolvedRequest)
+        }
+        val initialFileRef = resolvedRequest.targetScreenOrClass.ifEmpty { resolvedRequest.prdPath }
 
         // Immediately surface the Manager card in RUNNING state on the Dashboard
         recordEvent(
@@ -141,9 +192,13 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
                 role = AgentRole.MANAGER,
                 status = AgentStatus.RUNNING,
                 currentTask = summaryTask,
-                toolName = "agy --agent manager",
+                toolName = if (resolvedRequest.continueSession) "agy --continue" else "agy --agent manager",
                 filePath = initialFileRef,
-                message = "Launching `agy` session ($summaryTask)...",
+                message = if (resolvedRequest.continueSession) {
+                    "Resuming interrupted `agy` session ($summaryTask)..."
+                } else {
+                    "Launching `agy` session ($summaryTask)..."
+                },
                 timestamp = System.currentTimeMillis(),
             )
         )
@@ -151,7 +206,7 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
         runner.start(
             executable = settings.agyExecutable,
             additionalArgs = settings.additionalCliArgs,
-            request = request,
+            request = resolvedRequest,
             activeServerPort = port,
         )
         notifyListenersOnEdt()
@@ -213,10 +268,53 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
         notifyListenersOnEdt()
     }
 
+    private fun persistConversationIdToDisk(convId: String) {
+        val basePath = project.basePath ?: return
+        runCatching {
+            val file = Path.of(basePath, ".agents", ".last-conversation-id")
+            java.nio.file.Files.createDirectories(file.parent)
+            java.nio.file.Files.writeString(file, "$convId\n")
+        }
+    }
+
+    private fun readPersistedConversationId(): String {
+        val basePath = project.basePath ?: return ""
+        return runCatching {
+            val file = Path.of(basePath, ".agents", ".last-conversation-id")
+            if (java.nio.file.Files.isRegularFile(file)) {
+                java.nio.file.Files.readString(file).trim()
+            } else {
+                ""
+            }
+        }.getOrDefault("")
+    }
+
     fun recordEvent(event: AgentEvent) {
+        if (event.role == AgentRole.MANAGER && event.conversationId.isNotBlank()) {
+            val convId = event.conversationId.trim()
+            AgentMonitorSettings.getInstance(project).state.lastManagerConversationId = convId
+            persistConversationIdToDisk(convId)
+        }
         val normalizedFilePath = normalizeProjectPath(event.filePath)
         synchronized(stateLock) {
             val now = event.timestamp.takeIf { it > 0 } ?: System.currentTimeMillis()
+            val convId = event.conversationId.trim()
+            val shortConv = convId.take(8)
+
+            // If this conversationId was previously recorded under a different temporary agentId (e.g. "dev-<shortId>"),
+            // merge its logs, modifiedFiles, and startedAt into the resolved shard card and remove the old ghost card!
+            var ghostRecord: MutableAgentRecord? = null
+            if (convId.isNotEmpty()) {
+                val candidateGhostKey = agentRecords.entries
+                    .firstOrNull { (k, v) ->
+                        k != event.agentId && (v.conversationId == convId || (shortConv.isNotEmpty() && k == "dev-$shortConv"))
+                    }
+                    ?.key
+                if (candidateGhostKey != null) {
+                    ghostRecord = agentRecords.remove(candidateGhostKey)
+                }
+            }
+
             val existing = agentRecords[event.agentId]
             val record = if (existing == null) {
                 val created = MutableAgentRecord(
@@ -226,13 +324,24 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
                     status = event.status,
                     currentTask = event.currentTask.ifBlank { "Initializing..." },
                     lastToolName = event.toolName,
-                    startedAt = now,
+                    startedAt = ghostRecord?.startedAt ?: now,
                     finishedAt = if (event.status.isActive) null else now,
                     updatedAt = now,
+                    conversationId = convId,
                 )
+                if (ghostRecord != null) {
+                    created.logs.addAll(ghostRecord.logs)
+                    created.modifiedFiles.addAll(ghostRecord.modifiedFiles)
+                }
                 agentRecords[event.agentId] = created
                 created
             } else {
+                if (ghostRecord != null) {
+                    existing.modifiedFiles.addAll(ghostRecord.modifiedFiles)
+                }
+                if (convId.isNotEmpty()) {
+                    existing.conversationId = convId
+                }
                 val wasActive = existing.status.isActive
                 if (!wasActive && event.status.isActive) {
                     existing.startedAt = now
@@ -272,6 +381,17 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
                     message = logMsg,
                 )
             )
+
+            // When Manager completes (DONE), also mark any lingering active subagent cards as DONE so timers stop
+            if (event.role == AgentRole.MANAGER && event.status == AgentStatus.DONE) {
+                agentRecords.values.forEach { other ->
+                    if (other.agentId != record.agentId && other.status.isActive) {
+                        other.status = AgentStatus.DONE
+                        other.finishedAt = now
+                        other.updatedAt = now
+                    }
+                }
+            }
         }
         notifyListenersOnEdt()
     }

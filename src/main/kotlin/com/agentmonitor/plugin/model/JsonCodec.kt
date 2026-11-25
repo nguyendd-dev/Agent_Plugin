@@ -18,6 +18,7 @@ object JsonCodec {
         val toolName = obj.string("toolName")
         val filePath = obj.string("filePath")
         val message = obj.string("message")
+        val conversationId = obj.string("conversationId")
         val timestamp = parseTimestamp(obj["timestamp"])
 
         return AgentEvent(
@@ -29,6 +30,7 @@ object JsonCodec {
             toolName = toolName,
             filePath = filePath,
             message = message,
+            conversationId = conversationId,
             timestamp = timestamp,
         )
     }

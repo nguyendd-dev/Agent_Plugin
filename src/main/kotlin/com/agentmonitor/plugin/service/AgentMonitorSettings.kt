@@ -17,12 +17,16 @@ class AgentMonitorSettings : PersistentStateComponent<AgentMonitorSettings.State
     data class State(
         var preferredPort: Int = AgentHttpEventServer.DEFAULT_PORT,
         var agyExecutable: String = "agy",
+        var autoApproveTools: Boolean = true,
         var additionalCliArgs: String = "",
         var lastPrdPath: String = "",
         var lastFigmaOrNotes: String = "",
         var lastFigmaNodeId: String = "",
         var lastTargetScreen: String = "",
         var lastCustomPrompt: String = "",
+        var lastScreenEditPrompt: String = "",
+        var lastSelectedModeTab: Int = 0,
+        var lastManagerConversationId: String = "",
     )
 
     private var currentState = State()

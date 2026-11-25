@@ -8,6 +8,7 @@ import javax.swing.Icon
  */
 object AllIconsCompat {
     val startIcon: Icon = AllIcons.Actions.Execute
+    val continueIcon: Icon = AllIcons.Actions.Resume
     val stopIcon: Icon = AllIcons.Actions.Suspend
     val clearIcon: Icon = AllIcons.Actions.GC
     val setupIcon: Icon = AllIcons.Actions.Download

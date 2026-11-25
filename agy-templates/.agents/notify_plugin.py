@@ -5,9 +5,10 @@ Antigravity Lifecycle Hook & CLI Bridge for the Agent Squad Monitor IDE Plugin.
 Supports two execution modes:
 1. Automatic Hook Mode (invoked by `agy` via `.agents/hooks.json`):
    Reads hook context JSON from stdin, maps lifecycle events (SessionStart,
-   PreToolUse, PostToolUse, Stop) to Agent Squad Monitor payloads, posts them to
-   `http://127.0.0.1:<port>/events`, and prints the required hook response JSON
-   to stdout without ever blocking or failing the agent loop.
+   PreInvocation, PreToolUse, PostToolUse, Stop) to Agent Squad Monitor payloads,
+   supports parallel sharded subagents (e.g., `Dev UI 1 (Home)`, `Dev UI 2 (Widget)`),
+   posts them to `http://127.0.0.1:<port>/events`, and prints the required hook
+   response JSON to stdout without ever blocking or failing the agent loop.
 2. Direct CLI Mode (manual test or explicit agent milestone reporting):
    python .agents/notify_plugin.py --role dev-ui --status RUNNING --task "Coding LoginScreen"
 """
@@ -15,16 +16,19 @@ Supports two execution modes:
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_PORT = 18923
 VALID_ROLES = {"manager", "dev-ui", "dev-function", "test", "dev-n"}
 APPROVAL_TOOLS = {"ask_question"}
+# Match [ROLE:...] only at the beginning of a prompt or line (never inside an inline example sentence)
+ROLE_TAG_REGEX = re.compile(r"^\s*\[role:([a-z0-9_-]+)(?::([^\]]+))?\]", re.IGNORECASE | re.MULTILINE)
 
 
 def configure_utf8_stdio() -> None:
@@ -92,6 +96,76 @@ def format_agent_name(role: str, short_id: str) -> str:
     return names.get(role, f"Agent ({short_id})")
 
 
+def slugify_shard_id(role: str, custom_name: Optional[str]) -> str:
+    if role == "manager":
+        return "manager"
+    base_name = format_agent_name(role, "").lower()
+    cleaned_custom = (custom_name or "").strip()
+    if not cleaned_custom or cleaned_custom.lower() == base_name:
+        return role
+    slug = re.sub(r"[^a-z0-9]+", "-", cleaned_custom.lower()).strip("-")
+    return f"{role}--{slug}" if slug else role
+
+
+def parse_identity_from_text(text: str) -> Optional[Tuple[str, Optional[str]]]:
+    """
+    Extract (role, optionalCustomShardName) from text.
+    Supports explicit tags at the start of a line like `[ROLE:dev-ui:Dev UI 1 (Home & Info)]`.
+    Checks Manager launch prompt signatures first so inline examples never mislabel Manager.
+    """
+    lower = text.lower()
+    if (
+        "you are the manager agent orchestrating" in lower
+        or "resume the interrupted android squad" in lower
+        or "manager agent — android squad coordinator" in lower
+    ):
+        return "manager", "Manager"
+
+    match = ROLE_TAG_REGEX.search(text)
+    if match:
+        raw_role = match.group(1).strip()
+        raw_custom = (match.group(2) or "").strip() or None
+        return normalize_role(raw_role), raw_custom
+
+    if "dev-ui subagent" in lower or "worktree-dev-ui" in lower:
+        return "dev-ui", None
+    if "dev-function subagent" in lower or "worktree-dev-function" in lower:
+        return "dev-function", None
+    if "test-agent subagent" in lower or "worktree-test" in lower:
+        return "test", None
+    return None
+
+
+def load_session_store() -> Dict[str, Any]:
+    cache_file = Path(__file__).resolve().parent / ".session-map.json"
+    try:
+        if cache_file.is_file():
+            raw = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_session_store(store: Dict[str, Any]) -> None:
+    cache_file = Path(__file__).resolve().parent / ".session-map.json"
+    try:
+        cache_file.write_text(json.dumps(store, indent=2, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def register_pending_subagent_dispatch(agent_id: str, agent_name: str, role: str) -> None:
+    store = load_session_store()
+    pending: List[Dict[str, str]] = store.get("_pending", [])
+    if not isinstance(pending, list):
+        pending = []
+    pending.append({"agentId": agent_id, "agentName": agent_name, "role": role})
+    store["_pending"] = pending[-12:]
+    save_session_store(store)
+
+
 def infer_identity_from_hook(payload: Dict[str, Any]) -> Tuple[str, str, str]:
     """Infer (agentId, agentName, role) from Antigravity hook stdin metadata."""
     conv_id = str(payload.get("conversationId") or "").strip()
@@ -100,68 +174,92 @@ def infer_identity_from_hook(payload: Dict[str, Any]) -> Tuple[str, str, str]:
     env_role = os.environ.get("AGENT_ROLE", "").strip()
     env_id = os.environ.get("AGENT_ID", "").strip()
     env_name = os.environ.get("AGENT_NAME", "").strip()
-    if env_role:
+    if env_role and env_id:
         role = normalize_role(env_role)
-        return (
-            env_id or (role if role == "manager" else f"{role}-{short_id}"),
-            env_name or format_agent_name(role, short_id),
-            role,
-        )
+        return env_id, env_name or format_agent_name(role, short_id), role
 
-    hints = []
-    transcript_path = payload.get("transcriptPath")
-    if transcript_path and os.path.isfile(str(transcript_path)):
-        try:
-            with open(str(transcript_path), "r", encoding="utf-8", errors="ignore") as f:
-                for _ in range(8):
-                    line = f.readline()
-                    if not line:
-                        break
-                    hints.append(line.lower())
-        except OSError:
-            pass
+    last_input = str(payload.get("lastUserInput") or "")
+    cwd_text = str(payload.get("cwd") or "")
 
-    last_input = str(payload.get("lastUserInput") or "").lower()
-    cwd_lower = str(payload.get("cwd") or "").lower()
-    combined = "\n".join(hints) + "\n" + last_input + "\n" + cwd_lower
+    detected = parse_identity_from_text(last_input + "\n" + cwd_text)
 
-    if "dev-ui subagent" in combined or "name: dev-ui" in combined or "worktree-dev-ui" in combined:
-        role = "dev-ui"
-    elif "dev-function subagent" in combined or "name: dev-function" in combined or "worktree-dev-function" in combined:
-        role = "dev-function"
-    elif "test-agent subagent" in combined or "name: test-agent" in combined or "worktree-test" in combined:
-        role = "test"
-    elif "manager agent" in combined or "name: manager" in combined or not conv_id:
-        role = "manager"
-    else:
-        role = resolve_or_assign_session_role(conv_id)
+    if not detected:
+        transcript_path = payload.get("transcriptPath")
+        if transcript_path and os.path.isfile(str(transcript_path)):
+            try:
+                with open(str(transcript_path), "r", encoding="utf-8", errors="ignore") as f:
+                    head_lines = "".join(f.readline() for _ in range(12))
+                    detected = parse_identity_from_text(head_lines)
+            except OSError:
+                pass
 
-    agent_id = "manager" if role == "manager" else f"{role}-{short_id}"
-    agent_name = format_agent_name(role, short_id)
-    return agent_id, agent_name, role
+    return resolve_or_assign_session_identity(conv_id, short_id, detected)
 
 
-def resolve_or_assign_session_role(conv_id: str) -> str:
-    if not conv_id:
-        return "manager"
-    cache_file = Path(__file__).resolve().parent / ".session-map.json"
-    data: Dict[str, str] = {}
-    try:
-        if cache_file.is_file():
-            data = json.loads(cache_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = {}
+def resolve_or_assign_session_identity(
+    conv_id: str,
+    short_id: str,
+    detected: Optional[Tuple[str, Optional[str]]],
+) -> Tuple[str, str, str]:
+    store = load_session_store()
+    sessions: Dict[str, Any] = store.get("sessions", {})
+    if not isinstance(sessions, dict):
+        sessions = {}
 
-    if conv_id in data:
-        return data[conv_id]
+    if detected:
+        role, custom_name = detected
+        agent_name = custom_name or format_agent_name(role, short_id)
+        agent_id = slugify_shard_id(role, custom_name)
+        if conv_id:
+            sessions[conv_id] = {"agentId": agent_id, "agentName": agent_name, "role": role}
+            store["sessions"] = sessions
+            save_session_store(store)
+        return agent_id, agent_name, role
 
-    assigned = "manager" if "manager" not in data.values() else "dev-n"
-    data[conv_id] = assigned
-    try:
-        cache_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    except OSError:
-        pass
-    return assigned
+    if conv_id and conv_id in sessions:
+        entry = sessions[conv_id]
+        if isinstance(entry, dict):
+            return (
+                str(entry.get("agentId") or f"dev-{short_id}"),
+                str(entry.get("agentName") or f"Dev Worker ({short_id})"),
+                str(entry.get("role") or "dev-n"),
+            )
+
+    # First root session without pending dispatches is Manager
+    has_manager = any(
+        isinstance(v, dict) and v.get("role") == "manager"
+        for v in sessions.values()
+    )
+    if not has_manager:
+        entry = {"agentId": "manager", "agentName": "Manager", "role": "manager"}
+        if conv_id:
+            sessions[conv_id] = entry
+            store["sessions"] = sessions
+            save_session_store(store)
+        return "manager", "Manager", "manager"
+
+    # Otherwise check if Manager just queued a pending subagent dispatch
+    pending = store.get("_pending", [])
+    if isinstance(pending, list) and pending:
+        claimed = pending.pop(0)
+        store["_pending"] = pending
+        if isinstance(claimed, dict):
+            agent_id = str(claimed.get("agentId") or f"dev-{short_id}")
+            agent_name = str(claimed.get("agentName") or f"Dev Worker ({short_id})")
+            role = str(claimed.get("role") or "dev-n")
+            if conv_id:
+                sessions[conv_id] = {"agentId": agent_id, "agentName": agent_name, "role": role}
+                store["sessions"] = sessions
+            save_session_store(store)
+            return agent_id, agent_name, role
+
+    fallback_id = f"dev-{short_id}"
+    fallback_name = f"Dev Worker ({short_id})"
+    if conv_id:
+        sessions[conv_id] = {"agentId": fallback_id, "agentName": fallback_name, "role": "dev-n"}
+        store["sessions"] = sessions
+        save_session_store(store)
+    return fallback_id, fallback_name, "dev-n"
 
 
 def extract_tool_details(tool_call: Dict[str, Any]) -> Tuple[str, str, str]:
@@ -182,8 +280,11 @@ def extract_tool_details(tool_call: Dict[str, Any]) -> Tuple[str, str, str]:
         or ""
     ).strip()
 
-    if tool_name == "invoke_subagent":
-        sub_type = args.get("TypeName") or args.get("Role") or "subagent"
+    if tool_name == "define_subagent":
+        sub_name = args.get("Name") or "subagent"
+        summary = f"Registering subagent: {sub_name}"
+    elif tool_name == "invoke_subagent":
+        sub_type = args.get("Role") or args.get("TypeName") or "subagent"
         summary = f"Dispatching subagent: {sub_type}"
     elif args.get("toolSummary"):
         summary = str(args.get("toolSummary"))
@@ -250,9 +351,18 @@ def handle_hook_stdin() -> int:
 
     if event_name == "SessionStart":
         status = "RUNNING"
-        user_input = str(payload.get("lastUserInput") or "").strip()
-        current_task = (user_input[:120] + "...") if len(user_input) > 120 else (user_input or "Initializing session")
+        user_input = str(payload.get("lastUserInput") or "").strip().splitlines()[0] if payload.get("lastUserInput") else ""
+        current_task = (user_input[:110] + "...") if len(user_input) > 110 else (user_input or "Session initialized")
         message = f"[{agent_name}] Session started"
+        hook_stdout = {}
+
+    elif event_name == "PreInvocation":
+        status = "RUNNING"
+        inv_num = payload.get("invocationNum")
+        step_str = f" (turn #{inv_num})" if inv_num is not None else ""
+        tool_name = "thinking"
+        current_task = f"Reasoning & planning next actions{step_str}..."
+        message = f"[{agent_name}] Thinking & generating response{step_str}..."
         hook_stdout = {}
 
     elif event_name == "PreToolUse":
@@ -269,20 +379,41 @@ def handle_hook_stdin() -> int:
 
         if tool_name == "invoke_subagent" and isinstance(tool_call.get("args"), dict):
             sub_args = tool_call["args"]
-            sub_type = str(sub_args.get("TypeName") or sub_args.get("Role") or "dev-n")
-            sub_role = normalize_role(sub_type)
-            sub_prompt = str(sub_args.get("Prompt") or "Assigned task by Manager").strip().splitlines()[0][:120]
+            raw_prompt = str(sub_args.get("Prompt") or "")
+            raw_role_arg = str(sub_args.get("Role") or "").strip()
+            raw_type_arg = str(sub_args.get("TypeName") or "").strip()
+
+            parsed = parse_identity_from_text(raw_prompt)
+            if parsed:
+                sub_role, tag_custom_name = parsed
+            else:
+                sub_role = normalize_role(raw_type_arg or raw_role_arg or "dev-n")
+                tag_custom_name = None
+
+            custom_display_name = tag_custom_name or raw_role_arg or format_agent_name(sub_role, "")
+            sub_id = slugify_shard_id(sub_role, custom_display_name)
+            if sub_id == "dev-n":
+                sub_id = f"dev-{now_ms % 10000}"
+
+            clean_lines = [
+                ln.strip()
+                for ln in raw_prompt.splitlines()
+                if ln.strip() and not ln.strip().lower().startswith("[role:")
+            ]
+            sub_prompt = (clean_lines[0][:120] if clean_lines else "Assigned task by Manager")
+
+            register_pending_subagent_dispatch(sub_id, custom_display_name, sub_role)
             post_event(
                 port,
                 {
-                    "agentId": sub_role if sub_role != "dev-n" else f"dev-{now_ms % 10000}",
-                    "agentName": str(sub_args.get("Role") or format_agent_name(sub_role, "")),
+                    "agentId": sub_id,
+                    "agentName": custom_display_name,
                     "role": sub_role,
                     "status": "RUNNING",
                     "currentTask": sub_prompt,
                     "toolName": "invoke_subagent",
                     "filePath": "",
-                    "message": f"Dispatched by {agent_name}",
+                    "message": f"Dispatched by {agent_name}: {sub_prompt}",
                     "timestamp": now_ms,
                 },
             )
@@ -302,10 +433,17 @@ def handle_hook_stdin() -> int:
     elif event_name == "Stop":
         reason = str(payload.get("terminationReason") or "").strip()
         err = str(payload.get("error") or "").strip()
+        fully_idle = payload.get("fullyIdle", True)
         if reason == "ERROR" or err:
             status = "ERROR"
             current_task = "Stopped due to error"
             message = err or f"Terminated with status: {reason}"
+        elif fully_idle is False:
+            # The agent paused its current turn while background subagents/tasks are still running
+            status = "RUNNING"
+            tool_name = "awaiting_subagents"
+            current_task = "Waiting for parallel subagents to finish..."
+            message = f"[{agent_name}] Waiting for active subagents to report back..."
         else:
             status = "DONE"
             current_task = "Task completed"
@@ -328,6 +466,7 @@ def handle_hook_stdin() -> int:
             "toolName": tool_name,
             "filePath": file_path,
             "message": message,
+            "conversationId": str(payload.get("conversationId") or "").strip(),
             "timestamp": now_ms,
         },
     )
@@ -359,7 +498,7 @@ def handle_cli_args(argv: list) -> int:
     args = parser.parse_args(argv)
 
     role = normalize_role(args.role)
-    agent_id = args.agent_id or role
+    agent_id = args.agent_id or slugify_shard_id(role, args.name)
     agent_name = args.name or format_agent_name(role, agent_id)
     port = args.port if args.port > 0 else resolve_port(os.getcwd())
 

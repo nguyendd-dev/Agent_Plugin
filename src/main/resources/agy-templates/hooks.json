@@ -8,6 +8,13 @@
         "timeout": 5
       }
     ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python notify_plugin.py || python3 notify_plugin.py",
+        "timeout": 5
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "*",
