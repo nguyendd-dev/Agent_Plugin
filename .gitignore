@@ -5,10 +5,7 @@
 .kotlin
 build
 out
+local.properties
 
-# Agent Squad Monitor runtime files
-.agents/plugin-port
-.agents/.session-map.json
-
-# Agents config
-.agents/
+# Ignore root workspace .agents/ while keeping agy-templates/.agents/ tracked in Git
+/.agents/
