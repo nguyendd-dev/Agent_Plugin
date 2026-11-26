@@ -1,9 +1,13 @@
 package com.agentmonitor.plugin.ui
 
+import com.agentmonitor.plugin.model.AgentLogEntry
 import com.agentmonitor.plugin.model.AgentState
 import com.agentmonitor.plugin.runner.AgyLaunchRequest
 import com.agentmonitor.plugin.service.AgentMonitorProjectService
 import com.agentmonitor.plugin.service.AgentMonitorSettings
+import com.intellij.diff.DiffContentFactory
+import com.intellij.diff.DiffManager
+import com.intellij.diff.requests.SimpleDiffRequest
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileChooser.FileChooser
@@ -11,6 +15,7 @@ import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.vfs.LocalFileSystem
@@ -55,9 +60,12 @@ import javax.swing.Timer
 import javax.swing.event.DocumentEvent
 
 /**
- * Main Swing UI for the "Agent Squad Monitor" Tool Window.
- * Separates "Full Project (PRD & Figma)" and "Edit Screen / Feature (Target Screen & Node ID)"
- * into two clear tabs so users can easily switch between building a full app and tweaking a single screen.
+ * Main Swing UI for the "Agent Squad Monitor" Tool Window (v11).
+ * Includes:
+ * - Two-tab workflow selector ("1. Full Project" vs "2. Edit Screen / Small Feature")
+ * - 1-Click Quick Preset prompt templates (Reskin Only, Git Merge, Bug Fix, Full Feature)
+ * - Effort selector (`default | low | medium | high | xhigh | max`)
+ * - Incremental log rendering & native side-by-side Git Diff viewer in the Modified Files tab
  */
 class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPanel>(BorderLayout()), Disposable {
 
@@ -76,7 +84,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
     // TAB 1: Full Project / PRD Mode Controls
     // =========================================================================
     private val prdField = TextFieldWithBrowseButton().apply {
-        (textField as? JBTextField)?.emptyText?.text = "Select PRD document (.md, .pdf, .txt) — click folder icon to browse"
+        (textField as? JBTextField)?.emptyText?.text = "Optional: Select PRD document (.md, .pdf, .txt) — click folder icon to browse"
         text = settings.state.lastPrdPath
         addActionListener { choosePrdFile() }
     }
@@ -130,7 +138,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         lineWrap = true
         wrapStyleWord = true
         font = JBUI.Fonts.label()
-        emptyText.text = "Describe what to change or fix on this screen / feature (UI, logic, or bug fix)..."
+        emptyText.text = "Describe what to change or reskin on this screen / feature..."
         text = settings.state.lastScreenEditPrompt
     }
 
@@ -140,7 +148,6 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         selectedIndex = settings.state.lastSelectedModeTab.coerceIn(0, 1)
         addChangeListener {
             settings.state.lastSelectedModeTab = selectedIndex
-            // Keep Figma file URL synced for convenience if one tab is blank
             if (selectedIndex == 1 && screenFigmaUrlField.text.isBlank() && fullFigmaUrlField.text.isNotBlank()) {
                 screenFigmaUrlField.text = fullFigmaUrlField.text
             } else if (selectedIndex == 0 && fullFigmaUrlField.text.isBlank() && screenFigmaUrlField.text.isNotBlank()) {
@@ -175,7 +182,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
     }
 
     private val clearButton = JButton("Clear", AllIconsCompat.clearIcon).apply {
-        toolTipText = "Clear agent dashboard cards and timeline logs"
+        toolTipText = "Clear all input fields, agent dashboard cards, and timeline logs"
         addActionListener { handleClear() }
     }
 
@@ -183,6 +190,15 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         toolTipText = "Pass --dangerously-skip-permissions so headless `agy` can call Figma MCP, edit files, and run Gradle"
         addActionListener {
             settings.state.autoApproveTools = isSelected
+        }
+    }
+
+    private val effortOptions = arrayOf("default", "low", "medium", "high", "xhigh", "max")
+    private val effortComboBox = ComboBox(effortOptions).apply {
+        toolTipText = "Reasoning effort (--effort): use 'medium' for fast reskin/merge, 'high' for complex architecture"
+        selectedItem = settings.state.reasoningEffort.ifBlank { "default" }
+        addActionListener {
+            settings.state.reasoningEffort = (selectedItem as? String) ?: "default"
         }
     }
 
@@ -227,6 +243,10 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         margin = JBUI.insets(8)
     }
 
+    private var lastRenderedAgentId: String? = null
+    private var lastRenderedLogCount: Int = 0
+    private var lastRenderedFirstTimestamp: Long = -1L
+
     private val modifiedFilesModel = DefaultListModel<String>()
     private val modifiedFilesList = JBList(modifiedFilesModel).apply {
         selectionMode = ListSelectionModel.SINGLE_SELECTION
@@ -249,7 +269,11 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
                 val index = locationToIndex(e.point)
                 if (index >= 0) {
                     val path = model.getElementAt(index)
-                    openFileInEditor(path)
+                    if (e.clickCount >= 2) {
+                        showGitDiffForFile(path)
+                    } else {
+                        openFileInEditor(path)
+                    }
                 }
             }
         })
@@ -257,14 +281,34 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
             override fun keyPressed(e: KeyEvent) {
                 if (e.keyCode == KeyEvent.VK_ENTER) {
                     selectedValue?.let { openFileInEditor(it) }
+                } else if (e.keyCode == KeyEvent.VK_D && e.isControlDown) {
+                    selectedValue?.let { showGitDiffForFile(it) }
                 }
             }
         })
     }
 
+    private val openSelectedFileButton = JButton("Open File", AllIconsCompat.fileIcon).apply {
+        toolTipText = "Open the selected file in the Android Studio editor (Single-Click / Enter)"
+        addActionListener {
+            modifiedFilesList.selectedValue?.let { openFileInEditor(it) }
+        }
+    }
+
+    private val showGitDiffButton = JButton("Show Git Diff", AllIconsCompat.diffIcon).apply {
+        toolTipText = "Compare the selected file against Git HEAD in Android Studio's side-by-side Diff Viewer (Double-Click / Ctrl+D)"
+        addActionListener {
+            val target = modifiedFilesList.selectedValue
+                ?: modifiedFilesModel.elements().asSequence().firstOrNull()
+            if (target != null) {
+                showGitDiffForFile(target)
+            }
+        }
+    }
+
     private val detailTabs = JBTabbedPane().apply {
         addTab("Timeline Log", JBScrollPane(timelineArea))
-        addTab("Modified Files (0)", JBScrollPane(modifiedFilesList))
+        addTab("Modified Files (0)", buildModifiedFilesTabPanel())
     }
 
     private var selectedAgentId: String? = null
@@ -310,6 +354,22 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         liveClockTimer.start()
     }
 
+    private fun buildModifiedFilesTabPanel(): JComponent {
+        val actionBar = JPanel(FlowLayout(FlowLayout.LEFT, 6, 4)).apply {
+            border = JBUI.Borders.customLine(JBColor.border(), 0, 0, 1, 0)
+            add(openSelectedFileButton)
+            add(showGitDiffButton)
+            add(JBLabel(" (Click to open • Double-click for Git Diff)").apply {
+                foreground = UIUtil.getContextHelpForeground()
+                font = JBUI.Fonts.smallFont()
+            })
+        }
+        return JPanel(BorderLayout()).apply {
+            add(actionBar, BorderLayout.NORTH)
+            add(JBScrollPane(modifiedFilesList).apply { border = JBUI.Borders.empty() }, BorderLayout.CENTER)
+        }
+    }
+
     private fun buildFullProjectTabPanel(): JComponent {
         val promptScroll = JBScrollPane(fullCustomPromptArea).apply {
             preferredSize = Dimension(100, JBUI.scale(52))
@@ -350,14 +410,16 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
             add(statusFeedbackLabel, BorderLayout.EAST)
         }
 
-        val leftButtons = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
+        val leftButtons = JPanel(FlowLayout(FlowLayout.LEFT, 4, 0)).apply {
             add(startAgyButton)
             add(continueButton)
             add(stopButton)
             add(clearButton)
             add(autoApproveCheckBox)
+            add(JBLabel(" |  Effort:"))
+            add(effortComboBox)
         }
-        val rightButtons = JPanel(FlowLayout(FlowLayout.RIGHT, 6, 0)).apply {
+        val rightButtons = JPanel(FlowLayout(FlowLayout.RIGHT, 4, 0)).apply {
             add(setupAgentsButton)
             add(settingsButton)
         }
@@ -501,12 +563,44 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
 
     private fun handleStartAgy(continueSession: Boolean = false) {
         val isScreenMode = modeTabs.selectedIndex == 1
+        if (!continueSession) {
+            if (isScreenMode) {
+                if (
+                    targetScreenField.text.isBlank() &&
+                    screenFigmaNodeIdField.text.isBlank() &&
+                    screenFigmaUrlField.text.isBlank() &&
+                    screenEditPromptArea.text.isBlank()
+                ) {
+                    Messages.showWarningDialog(
+                        project,
+                        "Please provide at least a Target Screen, Figma Node ID/URL, or describe what to change before starting.",
+                        "Agent Squad Monitor — Missing Input",
+                    )
+                    return
+                }
+            } else {
+                if (
+                    prdField.text.isBlank() &&
+                    fullFigmaUrlField.text.isBlank() &&
+                    fullCustomPromptArea.text.isBlank()
+                ) {
+                    Messages.showWarningDialog(
+                        project,
+                        "Please provide at least a PRD file, Figma URL, or Custom Prompt before starting.",
+                        "Agent Squad Monitor — Missing Input",
+                    )
+                    return
+                }
+            }
+        }
+
         statusFeedbackLabel.text = when {
             continueSession -> "Resuming interrupted `agy` session..."
             isScreenMode -> "Launching targeted screen edit via `agy`..."
             else -> "Launching full project flow via `agy`..."
         }
 
+        val selectedEffort = (effortComboBox.selectedItem as? String) ?: "default"
         val request = if (isScreenMode) {
             val rawNodeInput = screenFigmaNodeIdField.text.trim()
             val extractedNode = nodeIdRegex.find(rawNodeInput)?.groupValues?.get(1)
@@ -519,6 +613,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
                 targetScreenOrClass = targetScreenField.text,
                 customPrompt = screenEditPromptArea.text,
                 autoApproveTools = autoApproveCheckBox.isSelected,
+                reasoningEffort = selectedEffort,
                 continueSession = continueSession,
             )
         } else {
@@ -529,6 +624,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
                 targetScreenOrClass = "",
                 customPrompt = fullCustomPromptArea.text,
                 autoApproveTools = autoApproveCheckBox.isSelected,
+                reasoningEffort = selectedEffort,
                 continueSession = continueSession,
             )
         }
@@ -540,7 +636,27 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         if (monitorService.isProcessRunning) {
             monitorService.stopAgy()
         }
+        prdField.text = ""
+        fullFigmaUrlField.text = ""
+        fullCustomPromptArea.text = ""
+        targetScreenField.text = ""
+        screenFigmaNodeIdField.text = ""
+        screenFigmaUrlField.text = ""
+        screenEditPromptArea.text = ""
+
+        settings.state.apply {
+            lastPrdPath = ""
+            lastFigmaOrNotes = ""
+            lastFigmaNodeId = ""
+            lastTargetScreen = ""
+            lastCustomPrompt = ""
+            lastScreenEditPrompt = ""
+        }
+
         selectedAgentId = null
+        lastRenderedAgentId = null
+        lastRenderedLogCount = 0
+        lastRenderedFirstTimestamp = -1L
         monitorService.clearAgents()
         statusFeedbackLabel.text = ""
     }
@@ -578,11 +694,28 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         renderSelectedAgentDetails()
     }
 
+    private fun formatLogEntry(entry: AgentLogEntry): String = buildString {
+        val ts = timeFormatter.format(Instant.ofEpochMilli(entry.timestamp))
+        append('[').append(ts).append("] ")
+        append('[').append(entry.status.name).append(']')
+        if (entry.toolName.isNotBlank()) {
+            append(" (").append(entry.toolName).append(')')
+        }
+        append(' ').append(entry.message)
+        if (entry.filePath.isNotBlank() && !entry.message.contains(entry.filePath)) {
+            append(" -> ").append(entry.filePath)
+        }
+        append('\n')
+    }
+
     private fun renderSelectedAgentDetails() {
         val selected = agentList.selectedValue
         if (selected == null) {
             detailHeaderLabel.text = "Select an agent card above to inspect its timeline & modified files."
             timelineArea.text = ""
+            lastRenderedAgentId = null
+            lastRenderedLogCount = 0
+            lastRenderedFirstTimestamp = -1L
             modifiedFilesModel.clear()
             detailTabs.setTitleAt(1, "Modified Files (0)")
             return
@@ -591,36 +724,55 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         detailHeaderLabel.text =
             "${selected.agentName} (${selected.role.wireName}) — [${selected.status.label}] — ${selected.currentTask}"
 
-        val formattedLogs = buildString {
-            for (entry in selected.logs) {
-                val ts = timeFormatter.format(Instant.ofEpochMilli(entry.timestamp))
-                append('[').append(ts).append("] ")
-                append('[').append(entry.status.name).append(']')
-                if (entry.toolName.isNotBlank()) {
-                    append(" (").append(entry.toolName).append(')')
+        val logs = selected.logs
+        val firstTs = logs.firstOrNull()?.timestamp ?: -1L
+
+        // Fast incremental append if same agent and log buffer hasn't rolled over
+        if (
+            selected.agentId == lastRenderedAgentId &&
+            firstTs == lastRenderedFirstTimestamp &&
+            logs.size >= lastRenderedLogCount
+        ) {
+            if (logs.size > lastRenderedLogCount) {
+                val delta = buildString {
+                    for (i in lastRenderedLogCount until logs.size) {
+                        append(formatLogEntry(logs[i]))
+                    }
                 }
-                append(' ').append(entry.message)
-                if (entry.filePath.isNotBlank() && !entry.message.contains(entry.filePath)) {
-                    append(" -> ").append(entry.filePath)
-                }
-                append('\n')
+                timelineArea.append(delta)
+                timelineArea.caretPosition = timelineArea.document.length
+                lastRenderedLogCount = logs.size
             }
-        }
-        if (timelineArea.text != formattedLogs) {
-            timelineArea.text = formattedLogs
+        } else {
+            val fullText = buildString {
+                for (entry in logs) {
+                    append(formatLogEntry(entry))
+                }
+            }
+            timelineArea.text = fullText
             timelineArea.caretPosition = timelineArea.document.length
+            lastRenderedAgentId = selected.agentId
+            lastRenderedLogCount = logs.size
+            lastRenderedFirstTimestamp = firstTs
         }
 
-        modifiedFilesModel.clear()
-        selected.modifiedFiles.forEach { modifiedFilesModel.addElement(it) }
-        detailTabs.setTitleAt(1, "Modified Files (${selected.modifiedFiles.size})")
+        if (modifiedFilesModel.size() != selected.modifiedFiles.size) {
+            val prevSelectedFile = modifiedFilesList.selectedValue
+            modifiedFilesModel.clear()
+            selected.modifiedFiles.forEach { modifiedFilesModel.addElement(it) }
+            if (prevSelectedFile != null && selected.modifiedFiles.contains(prevSelectedFile)) {
+                modifiedFilesList.setSelectedValue(prevSelectedFile, false)
+            } else if (!modifiedFilesModel.isEmpty) {
+                modifiedFilesList.selectedIndex = 0
+            }
+            detailTabs.setTitleAt(1, "Modified Files (${selected.modifiedFiles.size})")
+        }
     }
 
-    private fun openFileInEditor(rawPath: String) {
+    private fun resolveProjectFile(rawPath: String): File? {
         val trimmed = rawPath.trim()
-        if (trimmed.isEmpty()) return
-
-        val candidateFile = File(trimmed).let { file ->
+        if (trimmed.isEmpty()) return null
+        return File(trimmed).let { file ->
             if (file.isAbsolute) {
                 file
             } else {
@@ -628,7 +780,10 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
                 if (base != null) File(base, trimmed) else file
             }
         }
+    }
 
+    private fun openFileInEditor(rawPath: String) {
+        val candidateFile = resolveProjectFile(rawPath) ?: return
         val virtualFile = LocalFileSystem.getInstance().refreshAndFindFileByIoFile(candidateFile)
         if (virtualFile != null && virtualFile.isValid && !virtualFile.isDirectory) {
             FileEditorManager.getInstance(project).openFile(virtualFile, true)
@@ -639,6 +794,60 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
                 "Agent Squad Monitor",
             )
         }
+    }
+
+    private fun showGitDiffForFile(rawPath: String) {
+        val candidateFile = resolveProjectFile(rawPath) ?: return
+        val virtualFile = LocalFileSystem.getInstance().refreshAndFindFileByIoFile(candidateFile)
+        if (virtualFile == null || !virtualFile.isValid || virtualFile.isDirectory) {
+            Messages.showInfoMessage(
+                project,
+                "File not found on disk:\n${candidateFile.absolutePath}",
+                "Agent Squad Monitor",
+            )
+            return
+        }
+
+        val basePath = project.basePath
+        val relPath = if (basePath != null) {
+            runCatching {
+                Path.of(basePath).normalize().relativize(candidateFile.toPath().normalize()).toString().replace('\\', '/')
+            }.getOrDefault(rawPath.replace('\\', '/'))
+        } else {
+            rawPath.replace('\\', '/')
+        }
+
+        val headText = if (basePath != null) {
+            runCatching {
+                val proc = ProcessBuilder("git", "show", "HEAD:$relPath")
+                    .directory(File(basePath))
+                    .redirectErrorStream(false)
+                    .start()
+                val out = proc.inputStream.bufferedReader(Charsets.UTF_8).readText()
+                if (proc.waitFor() == 0) out else null
+            }.getOrNull()
+        } else {
+            null
+        }
+
+        val contentFactory = DiffContentFactory.getInstance()
+        val leftContent = if (headText != null) {
+            contentFactory.create(project, headText, virtualFile.fileType)
+        } else {
+            contentFactory.create(project, "", virtualFile.fileType)
+        }
+        val rightContent = contentFactory.create(project, virtualFile)
+        val leftTitle = if (headText != null) "HEAD (Before Agent): $relPath" else "New File (Not in Git HEAD)"
+        val rightTitle = "Workspace (Modified by Agent): $relPath"
+
+        val diffRequest = SimpleDiffRequest(
+            "Agent Squad Diff — $relPath",
+            leftContent,
+            rightContent,
+            leftTitle,
+            rightTitle,
+        )
+        DiffManager.getInstance().showDiff(project, diffRequest)
     }
 
     private fun runOnEdt(action: () -> Unit) {

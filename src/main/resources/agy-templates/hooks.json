@@ -5,14 +5,14 @@
       {
         "type": "command",
         "command": "python notify_plugin.py || python3 notify_plugin.py",
-        "timeout": 5
+        "timeout": 4
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
         "command": "python notify_plugin.py || python3 notify_plugin.py",
-        "timeout": 5
+        "timeout": 4
       }
     ],
     "PreToolUse": [
@@ -22,19 +22,19 @@
           {
             "type": "command",
             "command": "python notify_plugin.py || python3 notify_plugin.py",
-            "timeout": 5
+            "timeout": 4
           }
         ]
       }
     ],
     "PostToolUse": [
       {
-        "matcher": "*",
+        "matcher": "write_file|edit_file|run_command|invoke_subagent|define_subagent|call_mcp_tool",
         "hooks": [
           {
             "type": "command",
             "command": "python notify_plugin.py || python3 notify_plugin.py",
-            "timeout": 5
+            "timeout": 4
           }
         ]
       }
@@ -43,7 +43,7 @@
       {
         "type": "command",
         "command": "python notify_plugin.py || python3 notify_plugin.py",
-        "timeout": 5
+        "timeout": 4
       }
     ]
   }

@@ -302,6 +302,33 @@ def extract_tool_details(tool_call: Dict[str, Any]) -> Tuple[str, str, str]:
     return tool_name, file_path, summary
 
 
+def extract_latest_thinking_snippet(transcript_path: Optional[str]) -> str:
+    """Read the last 6KB of transcript.jsonl to extract the latest model thinking sentence."""
+    if not transcript_path or not os.path.isfile(str(transcript_path)):
+        return ""
+    try:
+        size = os.path.getsize(str(transcript_path))
+        with open(str(transcript_path), "r", encoding="utf-8", errors="ignore") as f:
+            if size > 6144:
+                f.seek(size - 6144)
+            tail = f.read()
+        for line in reversed(tail.splitlines()):
+            line = line.strip()
+            if not line.startswith("{") or '"thinking"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+                thinking = str(obj.get("thinking") or "").strip()
+                if thinking:
+                    first_sentence = thinking.splitlines()[0].strip()
+                    return (first_sentence[:115] + "...") if len(first_sentence) > 115 else first_sentence
+            except ValueError:
+                continue
+    except OSError:
+        pass
+    return ""
+
+
 def post_event(port: int, event_payload: Dict[str, Any]) -> bool:
     url = os.environ.get("AGENT_MONITOR_URL", f"http://127.0.0.1:{port}/events")
     body = json.dumps(event_payload, ensure_ascii=False).encode("utf-8")
@@ -312,7 +339,7 @@ def post_event(port: int, event_payload: Dict[str, Any]) -> bool:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
+        with urllib.request.urlopen(req, timeout=0.5) as resp:
             return 200 <= resp.status < 300
     except (urllib.error.URLError, OSError, ValueError):
         return False
@@ -361,8 +388,13 @@ def handle_hook_stdin() -> int:
         inv_num = payload.get("invocationNum")
         step_str = f" (turn #{inv_num})" if inv_num is not None else ""
         tool_name = "thinking"
-        current_task = f"Reasoning & planning next actions{step_str}..."
-        message = f"[{agent_name}] Thinking & generating response{step_str}..."
+        thought = extract_latest_thinking_snippet(payload.get("transcriptPath"))
+        if thought:
+            current_task = f"Thinking{step_str}: {thought}"
+            message = f"[{agent_name}] Thinking{step_str}: {thought}"
+        else:
+            current_task = f"Reasoning & planning next actions{step_str}..."
+            message = f"[{agent_name}] Thinking & generating response{step_str}..."
         hook_stdout = {}
 
     elif event_name == "PreToolUse":

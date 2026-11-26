@@ -8,20 +8,26 @@ import com.agentmonitor.plugin.model.AgentStatus
 import com.agentmonitor.plugin.runner.AgyLaunchRequest
 import com.agentmonitor.plugin.runner.AgyProcessRunner
 import com.agentmonitor.plugin.server.AgentHttpEventServer
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Project-level orchestrator managing:
  * 1. Local HTTP Event Server (`127.0.0.1:<port>`)
- * 2. Live multi-agent squad state & timeline history
- * 3. Automatic `.agents/` workspace initialization & `agy` CLI execution
+ * 2. Live multi-agent squad state & timeline history (with 80ms EDT coalescing)
+ * 3. Automatic `.agents/` workspace initialization, `agy` CLI execution & IDE Balloon notifications
  */
 class AgentMonitorProjectService(private val project: Project) : Disposable {
 
@@ -63,6 +69,11 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
     private val agentRecords = LinkedHashMap<String, MutableAgentRecord>()
     private val listeners = CopyOnWriteArrayList<Listener>()
 
+    private val uiUpdatePending = AtomicBoolean(false)
+    private val debounceScheduler = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "agent-squad-ui-coalescer").apply { isDaemon = true }
+    }
+
     private val httpServer = AgentHttpEventServer(
         projectName = project.name,
         activeAgentCountProvider = { countActiveAgents() },
@@ -93,7 +104,7 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
         val preferredPort = AgentMonitorSettings.getInstance(project).state.preferredPort
         val port = httpServer.start(preferredPort)
         WorkspaceAgentInitializer.syncPortFile(project, port)
-        notifyListenersOnEdt()
+        notifyListenersOnEdt(immediate = true)
         return port
     }
 
@@ -101,7 +112,7 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
         httpServer.stop()
         val port = httpServer.start(newPreferredPort)
         WorkspaceAgentInitializer.syncPortFile(project, port)
-        notifyListenersOnEdt()
+        notifyListenersOnEdt(immediate = true)
         return port
     }
 
@@ -113,7 +124,7 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
             refreshVfs = true,
             overwriteTemplates = overwriteTemplates,
         )
-        notifyListenersOnEdt()
+        notifyListenersOnEdt(immediate = true)
         return result
     }
 
@@ -144,8 +155,8 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
             settings.lastCustomPrompt = cleanRequest.customPrompt
         }
         settings.autoApproveTools = cleanRequest.autoApproveTools
+        settings.reasoningEffort = cleanRequest.reasoningEffort
         if (!cleanRequest.continueSession) {
-            // Starting a brand-new session clears the previous Manager conversation ID until new hooks report it
             settings.lastManagerConversationId = ""
         }
 
@@ -161,7 +172,6 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
             cleanRequest
         }
 
-        // Flush project workspace settings immediately so inputs survive sudden power loss / crash
         ApplicationManager.getApplication()?.invokeLater({
             if (!project.isDisposed) project.save()
         }, ModalityState.nonModal())
@@ -171,7 +181,6 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
             project = project,
             activePort = port,
             refreshVfs = true,
-            // Preserve .session-map.json when resuming an interrupted conversation!
             preserveSessionMap = resolvedRequest.continueSession,
         )
 
@@ -184,7 +193,6 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
         }
         val initialFileRef = resolvedRequest.targetScreenOrClass.ifEmpty { resolvedRequest.prdPath }
 
-        // Immediately surface the Manager card in RUNNING state on the Dashboard
         recordEvent(
             AgentEvent(
                 agentId = "manager",
@@ -209,7 +217,7 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
             request = resolvedRequest,
             activeServerPort = port,
         )
-        notifyListenersOnEdt()
+        notifyListenersOnEdt(immediate = true)
     }
 
     private fun buildSummaryTask(request: AgyLaunchRequest): String {
@@ -258,22 +266,22 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
                 }
             }
         }
-        notifyListenersOnEdt()
+        notifyListenersOnEdt(immediate = true)
     }
 
     fun clearAgents() {
         synchronized(stateLock) {
             agentRecords.clear()
         }
-        notifyListenersOnEdt()
+        notifyListenersOnEdt(immediate = true)
     }
 
     private fun persistConversationIdToDisk(convId: String) {
         val basePath = project.basePath ?: return
         runCatching {
             val file = Path.of(basePath, ".agents", ".last-conversation-id")
-            java.nio.file.Files.createDirectories(file.parent)
-            java.nio.file.Files.writeString(file, "$convId\n")
+            Files.createDirectories(file.parent)
+            Files.writeString(file, "$convId\n")
         }
     }
 
@@ -281,8 +289,8 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
         val basePath = project.basePath ?: return ""
         return runCatching {
             val file = Path.of(basePath, ".agents", ".last-conversation-id")
-            if (java.nio.file.Files.isRegularFile(file)) {
-                java.nio.file.Files.readString(file).trim()
+            if (Files.isRegularFile(file)) {
+                Files.readString(file).trim()
             } else {
                 ""
             }
@@ -301,8 +309,6 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
             val convId = event.conversationId.trim()
             val shortConv = convId.take(8)
 
-            // If this conversationId was previously recorded under a different temporary agentId (e.g. "dev-<shortId>"),
-            // merge its logs, modifiedFiles, and startedAt into the resolved shard card and remove the old ghost card!
             var ghostRecord: MutableAgentRecord? = null
             if (convId.isNotEmpty()) {
                 val candidateGhostKey = agentRecords.entries
@@ -382,7 +388,6 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
                 )
             )
 
-            // When Manager completes (DONE), also mark any lingering active subagent cards as DONE so timers stop
             if (event.role == AgentRole.MANAGER && event.status == AgentStatus.DONE) {
                 agentRecords.values.forEach { other ->
                     if (other.agentId != record.agentId && other.status.isActive) {
@@ -448,7 +453,7 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
 
     private fun handleRunnerFinished(exitCode: Int, stoppedByUser: Boolean) {
         if (stoppedByUser) {
-            notifyListenersOnEdt()
+            notifyListenersOnEdt(immediate = true)
             return
         }
         val finalStatus = if (exitCode == 0) AgentStatus.DONE else AgentStatus.ERROR
@@ -466,6 +471,42 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
                 timestamp = System.currentTimeMillis(),
             )
         )
+        showCompletionBalloon(exitCode)
+    }
+
+    private fun showCompletionBalloon(exitCode: Int) {
+        val app = ApplicationManager.getApplication() ?: return
+        if (app.isUnitTestMode || project.isDisposed) return
+
+        val snapshot = getAgentsSnapshot()
+        val managerState = snapshot.firstOrNull { it.role == AgentRole.MANAGER } ?: snapshot.firstOrNull()
+        val elapsedStr = managerState?.formattedElapsed() ?: "00:00"
+        val totalFiles = snapshot.flatMap { it.modifiedFiles }.toSet().size
+        val agentCount = snapshot.size
+
+        val (title, content, type) = if (exitCode == 0) {
+            Triple(
+                "Agent Squad Completed ($elapsedStr)",
+                "Finished across $agentCount agent(s) • $totalFiles file(s) touched.",
+                NotificationType.INFORMATION,
+            )
+        } else {
+            Triple(
+                "Agent Squad Stopped with Error ($elapsedStr)",
+                "Process `agy` exited with code $exitCode. Check Timeline Log for details.",
+                NotificationType.ERROR,
+            )
+        }
+
+        app.invokeLater({
+            if (project.isDisposed) return@invokeLater
+            runCatching {
+                NotificationGroupManager.getInstance()
+                    .getNotificationGroup("Agent Squad Monitor")
+                    .createNotification(title, content, type)
+                    .notify(project)
+            }
+        }, ModalityState.nonModal())
     }
 
     private fun handleRunnerFailed(errorMessage: String) {
@@ -508,8 +549,31 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
         record.logs.addLast(entry)
     }
 
-    private fun notifyListenersOnEdt() {
+    /**
+     * Coalesces rapid bursts of events into at most one Swing EDT update every 80ms
+     * so high-frequency hooks or stdout chunks never lag the Android Studio UI thread.
+     */
+    private fun notifyListenersOnEdt(immediate: Boolean = false) {
         val app = ApplicationManager.getApplication() ?: return
+        if (immediate || app.isUnitTestMode) {
+            uiUpdatePending.set(false)
+            dispatchSnapshotToEdt(app)
+            return
+        }
+        if (uiUpdatePending.compareAndSet(false, true)) {
+            try {
+                debounceScheduler.schedule({
+                    uiUpdatePending.set(false)
+                    dispatchSnapshotToEdt(app)
+                }, UI_DEBOUNCE_MS, TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
+                uiUpdatePending.set(false)
+                dispatchSnapshotToEdt(app)
+            }
+        }
+    }
+
+    private fun dispatchSnapshotToEdt(app: com.intellij.openapi.application.Application) {
         val snapshot = getAgentsSnapshot()
         val port = activePort
         val running = isProcessRunning
@@ -526,6 +590,7 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
     }
 
     override fun dispose() {
+        debounceScheduler.shutdownNow()
         runner.stop()
         httpServer.stop()
         listeners.clear()
@@ -533,6 +598,7 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
 
     companion object {
         private const val MAX_LOGS_PER_AGENT = 500
+        private const val UI_DEBOUNCE_MS = 80L
 
         fun getInstance(project: Project): AgentMonitorProjectService = project.service()
     }

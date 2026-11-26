@@ -14,6 +14,19 @@ from pathlib import Path
 
 
 def detect_tasks(root: Path) -> tuple[str, str]:
+    cache_file = root / ".agents" / ".project-fingerprint.json"
+    if cache_file.is_file():
+        try:
+            import json
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            tasks = cached.get("recommendedGradleTasks") or {}
+            u_task = str(tasks.get("unitTest") or "").strip()
+            a_task = str(tasks.get("assemble") or "").strip()
+            if u_task and a_task:
+                return u_task, a_task
+        except Exception:
+            pass
+
     app_gradle = ""
     for candidate in (root / "app" / "build.gradle.kts", root / "app" / "build.gradle"):
         if candidate.is_file():

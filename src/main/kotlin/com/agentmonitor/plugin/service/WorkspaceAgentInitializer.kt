@@ -23,7 +23,7 @@ object WorkspaceAgentInitializer {
     const val AGENTS_IGNORE_COMMENT = "# Agents config"
     const val AGENTS_IGNORE_ENTRY = ".agents/"
     const val TEMPLATE_VERSION_IGNORE_ENTRY = ".agents/.template-version"
-    const val CURRENT_TEMPLATE_VERSION = "2026.11.25-v10"
+    const val CURRENT_TEMPLATE_VERSION = "2026.11.26-v11"
 
     val BUNDLED_TEMPLATE_PATHS: List<String> = listOf(
         "agents/manager.md",
@@ -223,11 +223,12 @@ object WorkspaceAgentInitializer {
                     content.contains("# Android UI/UX & Safe Reskin Runbook") ||
                     content.contains("agent-squad-monitor") ||
                     content.contains("Antigravity Lifecycle Hook & CLI Bridge")
-            val alreadyLatestV10 = content.contains("android-project-scout") ||
+            val alreadyLatestV11 = content.contains("android-project-scout") ||
                 content.contains("android-qa-verification") ||
                 content.contains("# Android UI/UX & Safe Reskin Runbook") ||
-                content.contains("awaiting_subagents")
-            isOurGeneratedFile && !alreadyLatestV10
+                content.contains("extract_latest_thinking_snippet") ||
+                content.contains("write_file|edit_file|run_command|invoke_subagent|define_subagent|call_mcp_tool")
+            isOurGeneratedFile && !alreadyLatestV11
         } catch (_: Exception) {
             false
         }

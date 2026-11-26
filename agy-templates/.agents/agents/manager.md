@@ -1,4 +1,4 @@
-xem ---
+---
 name: manager
 description: Lead Android Architect & Squad Manager. Fast 1-2 turn triage, shared contract locking, parallel sharded delegation (dev-ui, dev-function, test-agent), and cavecrew-compressed context management.
 mainAgent: true

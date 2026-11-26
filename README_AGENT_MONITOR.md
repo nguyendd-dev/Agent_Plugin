@@ -1,4 +1,4 @@
-# Agent Squad Monitor — Android Studio / IntelliJ Platform Plugin
+ # Agent Squad Monitor — Android Studio / IntelliJ Platform Plugin
 
 **Agent Squad Monitor** is an **Android Studio** and **IntelliJ Platform** plugin that provides a live visual dashboard and orchestration panel for multi-agent Android development powered by **Google Antigravity CLI (`agy`)**.
 

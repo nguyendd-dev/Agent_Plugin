@@ -23,6 +23,7 @@ data class AgyLaunchRequest(
     val targetScreenOrClass: String = "",
     val customPrompt: String = "",
     val autoApproveTools: Boolean = true,
+    val reasoningEffort: String = "default",
     val continueSession: Boolean = false,
     val resumeConversationId: String = "",
 )
@@ -97,6 +98,10 @@ class AgyProcessRunner(
         }
         if (request.autoApproveTools && "--dangerously-skip-permissions" !in extraParams) {
             cmd.addParameter("--dangerously-skip-permissions")
+        }
+        val effort = request.reasoningEffort.trim().lowercase()
+        if (effort.isNotEmpty() && effort != "default" && effort != "auto" && "--effort" !in extraParams) {
+            cmd.addParameters("--effort", effort)
         }
         if (extraParams.isNotEmpty()) {
             cmd.addParameters(extraParams)

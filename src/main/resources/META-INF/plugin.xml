@@ -38,5 +38,10 @@
             id="com.agentmonitor.plugin.settings"
             displayName="Agent Squad Monitor"
             nonDefaultProject="true"/>
+
+        <notificationGroup
+            id="Agent Squad Monitor"
+            displayType="BALLOON"
+            isLogByDefault="true"/>
     </extensions>
 </idea-plugin>

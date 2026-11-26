@@ -130,7 +130,14 @@ def main() -> int:
             "sampleChanges": git_lines[:15],
         },
     }
-    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    output_json = json.dumps(summary, indent=2, ensure_ascii=False)
+    try:
+        cache_path = root / ".agents" / ".project-fingerprint.json"
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(output_json, encoding="utf-8")
+    except OSError:
+        pass
+    print(output_json)
     return 0
 
 

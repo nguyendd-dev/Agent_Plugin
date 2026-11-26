@@ -14,4 +14,5 @@ object AllIconsCompat {
     val setupIcon: Icon = AllIcons.Actions.Download
     val settingsIcon: Icon = AllIcons.General.GearPlain
     val fileIcon: Icon = AllIcons.FileTypes.Any_type
+    val diffIcon: Icon = AllIcons.Actions.Diff
 }

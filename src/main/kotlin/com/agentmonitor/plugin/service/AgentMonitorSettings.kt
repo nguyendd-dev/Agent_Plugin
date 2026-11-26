@@ -18,6 +18,7 @@ class AgentMonitorSettings : PersistentStateComponent<AgentMonitorSettings.State
         var preferredPort: Int = AgentHttpEventServer.DEFAULT_PORT,
         var agyExecutable: String = "agy",
         var autoApproveTools: Boolean = true,
+        var reasoningEffort: String = "default",
         var additionalCliArgs: String = "",
         var lastPrdPath: String = "",
         var lastFigmaOrNotes: String = "",
