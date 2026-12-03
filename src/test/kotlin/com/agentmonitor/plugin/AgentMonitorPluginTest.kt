@@ -225,4 +225,51 @@ class AgentMonitorPluginTest : BasePlatformTestCase() {
         assertEquals(AgentStatus.RUNNING, snapshot[0].status)
         assertEquals(listOf("app/src/main/java/AuthUiState.kt"), snapshot[0].modifiedFiles)
     }
+
+    fun testClearSessionChatsDeletesOnlyTargetSession() {
+        val settings = com.agentmonitor.plugin.service.AgentMonitorSettings.getInstance(project)
+        val monitorService = project.service<AgentMonitorProjectService>()
+        settings.state.promptHistory.clear()
+
+        // Session A with 2 chats, Session B with 2 chats
+        settings.state.promptHistory.add(
+            com.agentmonitor.plugin.service.AgentMonitorSettings.PromptHistoryEntry(
+                promptText = "Session A - Turn 1",
+                conversationId = "conv-a",
+                sessionGroupId = "group-a",
+            )
+        )
+        settings.state.promptHistory.add(
+            com.agentmonitor.plugin.service.AgentMonitorSettings.PromptHistoryEntry(
+                promptText = "Session A - Follow-up",
+                conversationId = "conv-a",
+                sessionGroupId = "group-a",
+                isFollowUp = true,
+            )
+        )
+        settings.state.promptHistory.add(
+            com.agentmonitor.plugin.service.AgentMonitorSettings.PromptHistoryEntry(
+                promptText = "Session B - Turn 1",
+                conversationId = "conv-b",
+                sessionGroupId = "group-b",
+            )
+        )
+        settings.state.promptHistory.add(
+            com.agentmonitor.plugin.service.AgentMonitorSettings.PromptHistoryEntry(
+                promptText = "Session B - Follow-up",
+                conversationId = "conv-b",
+                sessionGroupId = "group-b",
+                isFollowUp = true,
+            )
+        )
+        settings.state.activeSessionGroupId = "group-b"
+        settings.state.lastManagerConversationId = "conv-b"
+
+        val removed = monitorService.clearSessionChats(targetSessionGroupId = "group-b", targetConversationId = "conv-b")
+        assertEquals(2, removed)
+        assertEquals(2, settings.state.promptHistory.size)
+        assertTrue(settings.state.promptHistory.all { it.sessionGroupId == "group-a" })
+        assertEquals("", settings.state.activeSessionGroupId)
+        assertEquals("", settings.state.lastManagerConversationId)
+    }
 }

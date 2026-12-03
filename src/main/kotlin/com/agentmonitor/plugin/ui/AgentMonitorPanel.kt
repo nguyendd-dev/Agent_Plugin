@@ -173,6 +173,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
     private var historyCursor: Int = settings.state.promptHistory.size
     private var draftPromptText: String = ""
     private var selectedHistoryConversationId: String = ""
+    private var selectedHistorySessionGroupId: String = ""
 
     private val prevPromptButton = JButton("Prev", AllIconsCompat.prevIcon).apply {
         toolTipText = "Load previous prompt & session from chat history so you can inspect or edit it"
@@ -187,6 +188,11 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
     private val newChatButton = JButton("New Chat", AllIconsCompat.newChatIcon).apply {
         toolTipText = "Clear prompt and start a fresh conversation (disconnect from previous session context)"
         addActionListener { handleNewChat() }
+    }
+
+    private val clearSessionButton = JButton("Clear Session", AllIconsCompat.clearIcon).apply {
+        toolTipText = "Delete all chat prompts belonging to this session (keeps other sessions intact)"
+        addActionListener { handleClearSession() }
     }
 
     private val historyPositionLabel = JBLabel("New Chat").apply {
@@ -443,6 +449,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
             add(prevPromptButton)
             add(nextPromptButton)
             add(newChatButton)
+            add(clearSessionButton)
         }
         val historyBar = JPanel(BorderLayout(8, 0)).apply {
             border = JBUI.Borders.empty(2, 6, 2, 10)
@@ -682,6 +689,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         // while the launched prompt is safely stored in history (accessible via ◀ Prev / Next ▶).
         draftPromptText = ""
         selectedHistoryConversationId = ""
+        selectedHistorySessionGroupId = ""
         if (isScreenMode) {
             screenEditPromptArea.text = ""
             settings.state.lastScreenEditPrompt = ""
@@ -716,6 +724,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
 
         draftPromptText = ""
         selectedHistoryConversationId = ""
+        selectedHistorySessionGroupId = ""
         historyCursor = monitorService.getPromptHistory().size
         selectedAgentId = null
         lastRenderedAgentId = null
@@ -763,10 +772,12 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         if (historyCursor >= history.size) {
             // Returned to the "New Chat" slot
             selectedHistoryConversationId = ""
+            selectedHistorySessionGroupId = ""
             activePromptArea().text = draftPromptText
         } else {
             val entry = history[historyCursor]
             selectedHistoryConversationId = entry.conversationId
+            selectedHistorySessionGroupId = entry.sessionGroupId
             val targetTab = entry.modeTab.coerceIn(0, 1)
             if (modeTabs.selectedIndex != targetTab) {
                 modeTabs.selectedIndex = targetTab
@@ -788,6 +799,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
     private fun handleNewChat() {
         draftPromptText = ""
         selectedHistoryConversationId = ""
+        selectedHistorySessionGroupId = ""
         fullCustomPromptArea.text = ""
         screenEditPromptArea.text = ""
         settings.state.lastCustomPrompt = ""
@@ -798,6 +810,30 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         refreshHistoryControls()
     }
 
+    private fun handleClearSession() {
+        if (monitorService.isProcessRunning) {
+            monitorService.stopAgy()
+        }
+        val removed = monitorService.clearSessionChats(
+            targetSessionGroupId = selectedHistorySessionGroupId,
+            targetConversationId = selectedHistoryConversationId,
+        )
+        draftPromptText = ""
+        selectedHistoryConversationId = ""
+        selectedHistorySessionGroupId = ""
+        fullCustomPromptArea.text = ""
+        screenEditPromptArea.text = ""
+        settings.state.lastCustomPrompt = ""
+        settings.state.lastScreenEditPrompt = ""
+        selectedAgentId = null
+        lastRenderedAgentId = null
+        lastRenderedLogCount = 0
+        lastRenderedFirstTimestamp = -1L
+        historyCursor = monitorService.getPromptHistory().size
+        statusFeedbackLabel.text = if (removed > 0) "Cleared $removed chat(s) in session" else "Session cleared"
+        refreshHistoryControls()
+    }
+
     private fun refreshHistoryControls() {
         val history = monitorService.getPromptHistory()
         if (historyCursor > history.size) {
@@ -805,6 +841,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         }
         prevPromptButton.isEnabled = history.isNotEmpty() && historyCursor > 0
         nextPromptButton.isEnabled = history.isNotEmpty() && historyCursor < history.size
+        clearSessionButton.isEnabled = history.isNotEmpty() || monitorService.hasResumableSession()
 
         historyPositionLabel.text = if (history.isEmpty()) {
             "New Chat"

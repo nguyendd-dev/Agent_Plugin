@@ -158,6 +158,9 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
         settings.reasoningEffort = cleanRequest.reasoningEffort
         if (!cleanRequest.continueSession) {
             settings.lastManagerConversationId = ""
+            settings.activeSessionGroupId = java.util.UUID.randomUUID().toString()
+        } else if (settings.activeSessionGroupId.isBlank()) {
+            settings.activeSessionGroupId = java.util.UUID.randomUUID().toString()
         }
 
         val resolvedConvId = when {
@@ -172,7 +175,7 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
             cleanRequest
         }
 
-        appendPromptHistoryEntry(settings, resolvedRequest)
+        appendPromptHistoryEntry(settings, resolvedRequest, settings.activeSessionGroupId)
 
         ApplicationManager.getApplication()?.invokeLater({
             if (!project.isDisposed) project.save()
@@ -302,6 +305,7 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
     private fun appendPromptHistoryEntry(
         settings: AgentMonitorSettings.State,
         request: AgyLaunchRequest,
+        sessionGroupId: String,
     ) {
         val isScreenMode = request.targetScreenOrClass.isNotEmpty() || request.figmaNodeId.isNotEmpty()
         val entry = AgentMonitorSettings.PromptHistoryEntry(
@@ -313,6 +317,7 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
             figmaNodeId = request.figmaNodeId,
             promptText = request.customPrompt,
             conversationId = request.resumeConversationId,
+            sessionGroupId = sessionGroupId,
             isFollowUp = request.continueSession,
         )
         val last = settings.promptHistory.lastOrNull()
@@ -343,6 +348,7 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
     fun startNewChatSession() {
         val state = AgentMonitorSettings.getInstance(project).state
         state.lastManagerConversationId = ""
+        state.activeSessionGroupId = ""
         val basePath = project.basePath
         if (basePath != null) {
             runCatching { Files.deleteIfExists(Path.of(basePath, ".agents", ".last-conversation-id")) }
@@ -350,8 +356,61 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
         notifyListenersOnEdt(immediate = true)
     }
 
+    /**
+     * Deletes all chat turns belonging to a single session (`sessionGroupId` or `conversationId`),
+     * leaving other sessions in history intact. Returns the number of removed chat entries.
+     */
+    fun clearSessionChats(
+        targetSessionGroupId: String = "",
+        targetConversationId: String = "",
+    ): Int {
+        val state = AgentMonitorSettings.getInstance(project).state
+        val groupId = targetSessionGroupId.trim().ifEmpty { state.activeSessionGroupId.trim() }
+        val convId = targetConversationId.trim().ifEmpty { state.lastManagerConversationId.trim() }
+
+        val beforeCount = state.promptHistory.size
+        when {
+            groupId.isNotEmpty() -> {
+                state.promptHistory.removeAll { it.sessionGroupId == groupId || (convId.isNotEmpty() && it.conversationId == convId) }
+            }
+            convId.isNotEmpty() -> {
+                state.promptHistory.removeAll { it.conversationId == convId }
+            }
+            state.promptHistory.isNotEmpty() -> {
+                val latestGroup = state.promptHistory.last().sessionGroupId
+                if (latestGroup.isNotEmpty()) {
+                    state.promptHistory.removeAll { it.sessionGroupId == latestGroup }
+                } else {
+                    state.promptHistory.removeAt(state.promptHistory.lastIndex)
+                }
+            }
+        }
+        val removedCount = beforeCount - state.promptHistory.size
+
+        val deletedActiveSession = (groupId.isNotEmpty() && groupId == state.activeSessionGroupId) ||
+            (convId.isNotEmpty() && convId == state.lastManagerConversationId) ||
+            (groupId.isEmpty() && convId.isEmpty())
+        if (deletedActiveSession) {
+            state.lastManagerConversationId = ""
+            state.activeSessionGroupId = ""
+            val basePath = project.basePath
+            if (basePath != null) {
+                runCatching { Files.deleteIfExists(Path.of(basePath, ".agents", ".last-conversation-id")) }
+            }
+            synchronized(stateLock) {
+                agentRecords.clear()
+            }
+        }
+
+        notifyListenersOnEdt(immediate = true)
+        return removedCount
+    }
+
     fun clearPromptHistory() {
         AgentMonitorSettings.getInstance(project).state.promptHistory.clear()
+        synchronized(stateLock) {
+            agentRecords.clear()
+        }
         startNewChatSession()
     }
 

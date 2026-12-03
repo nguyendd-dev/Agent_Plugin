@@ -23,6 +23,7 @@ class AgentMonitorSettings : PersistentStateComponent<AgentMonitorSettings.State
         var figmaNodeId: String = "",
         var promptText: String = "",
         var conversationId: String = "",
+        var sessionGroupId: String = "",
         var isFollowUp: Boolean = false,
     )
 
@@ -40,6 +41,7 @@ class AgentMonitorSettings : PersistentStateComponent<AgentMonitorSettings.State
         var lastScreenEditPrompt: String = "",
         var lastSelectedModeTab: Int = 0,
         var lastManagerConversationId: String = "",
+        var activeSessionGroupId: String = "",
         var promptHistory: MutableList<PromptHistoryEntry> = mutableListOf(),
     )
 
