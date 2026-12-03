@@ -14,6 +14,18 @@ import com.intellij.openapi.project.Project
 )
 class AgentMonitorSettings : PersistentStateComponent<AgentMonitorSettings.State> {
 
+    data class PromptHistoryEntry(
+        var timestamp: Long = 0L,
+        var modeTab: Int = 0,
+        var prdPath: String = "",
+        var targetScreen: String = "",
+        var figmaUrl: String = "",
+        var figmaNodeId: String = "",
+        var promptText: String = "",
+        var conversationId: String = "",
+        var isFollowUp: Boolean = false,
+    )
+
     data class State(
         var preferredPort: Int = AgentHttpEventServer.DEFAULT_PORT,
         var agyExecutable: String = "agy",
@@ -28,6 +40,7 @@ class AgentMonitorSettings : PersistentStateComponent<AgentMonitorSettings.State
         var lastScreenEditPrompt: String = "",
         var lastSelectedModeTab: Int = 0,
         var lastManagerConversationId: String = "",
+        var promptHistory: MutableList<PromptHistoryEntry> = mutableListOf(),
     )
 
     private var currentState = State()
@@ -39,6 +52,8 @@ class AgentMonitorSettings : PersistentStateComponent<AgentMonitorSettings.State
     }
 
     companion object {
+        const val MAX_PROMPT_HISTORY = 30
+
         fun getInstance(project: Project): AgentMonitorSettings = project.service()
     }
 }

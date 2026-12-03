@@ -15,4 +15,7 @@ object AllIconsCompat {
     val settingsIcon: Icon = AllIcons.General.GearPlain
     val fileIcon: Icon = AllIcons.FileTypes.Any_type
     val diffIcon: Icon = AllIcons.Actions.Diff
+    val prevIcon: Icon = AllIcons.Actions.Back
+    val nextIcon: Icon = AllIcons.Actions.Forward
+    val newChatIcon: Icon = AllIcons.General.Add
 }

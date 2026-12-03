@@ -277,27 +277,42 @@ class AgyProcessRunner(
         ): String {
             val trimmedCustom = request.customPrompt.trim()
             val normalizedTarget = relativizeIfInsideProject(projectRoot, request.targetScreenOrClass)
+            val trimmedFigmaUrl = request.figmaUrl.trim()
             val trimmedNodeId = request.figmaNodeId.trim()
 
             return buildString {
-                appendLine("Resume the interrupted Android Squad orchestration session from where it stopped.")
-                appendLine("1. Inspect the current workspace (`git status` and recently created/modified files) to see what has already been completed and what remains unfinished.")
-                if (normalizedTarget.isNotEmpty()) {
-                    appendLine("2. Active Target Screen / Class / Activity: `$normalizedTarget`.")
-                }
-                if (trimmedNodeId.isNotEmpty()) {
-                    appendLine("3. Active Figma Node ID: `$trimmedNodeId` (normalized: `${trimmedNodeId.replace('-', ':')}`).")
-                }
                 if (trimmedCustom.isNotEmpty()) {
-                    appendLine()
-                    appendLine("Additional User Instructions for Resuming:")
+                    appendLine("The user reviewed your previous work and provided follow-up refinement instructions:")
                     appendLine(trimmedCustom)
                     appendLine()
+                    if (normalizedTarget.isNotEmpty()) {
+                        appendLine("- Target Screen / Class / Activity: `$normalizedTarget`.")
+                    }
+                    if (trimmedFigmaUrl.isNotEmpty()) {
+                        appendLine("- Figma Design URL: $trimmedFigmaUrl")
+                    }
+                    if (trimmedNodeId.isNotEmpty()) {
+                        appendLine("- Specific Figma Node ID: `$trimmedNodeId` (normalized: `${trimmedNodeId.replace('-', ':')}`).")
+                    }
+                    append(
+                        "Apply these refinements using surgical-patch principles: dispatch `dev-ui` (for UI/Figma adjustments) " +
+                            "and/or `dev-function` (only if logic changes are required) via `invoke_subagent` (`Workspace: \"inherit\"`), " +
+                            "then run `test-agent` to verify a clean build."
+                    )
+                } else {
+                    appendLine("Resume the interrupted Android Squad orchestration session from where it stopped.")
+                    appendLine("1. Inspect the current workspace (`git status` and recently created/modified files) to see what has already been completed and what remains unfinished.")
+                    if (normalizedTarget.isNotEmpty()) {
+                        appendLine("2. Active Target Screen / Class / Activity: `$normalizedTarget`.")
+                    }
+                    if (trimmedNodeId.isNotEmpty()) {
+                        appendLine("3. Active Figma Node ID: `$trimmedNodeId` (normalized: `${trimmedNodeId.replace('-', ':')}`).")
+                    }
+                    append(
+                        "Delegate the remaining UI tasks to `dev-ui`, remaining ViewModel/data tasks to `dev-function`, " +
+                            "and final build/test verification to `test-agent` via `invoke_subagent` (`Workspace: \"inherit\"`), then integrate cleanly."
+                    )
                 }
-                append(
-                    "Delegate the remaining UI tasks to `dev-ui`, remaining ViewModel/data tasks to `dev-function`, " +
-                        "and final build/test verification to `test-agent` via `invoke_subagent` (`Workspace: \"inherit\"`), then integrate cleanly."
-                )
             }
         }
     }

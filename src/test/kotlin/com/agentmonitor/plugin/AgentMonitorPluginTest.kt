@@ -179,6 +179,24 @@ class AgentMonitorPluginTest : BasePlatformTestCase() {
         assertTrue(targetedPrompt.contains("124-582"))
         assertTrue(targetedPrompt.contains("124:582"))
         assertTrue(targetedPrompt.contains("Update snooze button ripple and keep existing BaseActivity lifecycle."))
+
+        val followUpPrompt = AgyProcessRunner.buildContinueManagerPrompt(
+            projectRoot = root,
+            request = AgyLaunchRequest(
+                figmaUrl = "https://www.figma.com/design/abc123/Wakey",
+                customPrompt = "Màn Onboarding nút Next bị lệch, sửa padding 24dp.",
+                continueSession = true,
+            ),
+        )
+        assertTrue(followUpPrompt.contains("follow-up refinement instructions"))
+        assertTrue(followUpPrompt.contains("Màn Onboarding nút Next bị lệch, sửa padding 24dp."))
+        assertTrue(followUpPrompt.contains("surgical-patch"))
+
+        val resumePrompt = AgyProcessRunner.buildContinueManagerPrompt(
+            projectRoot = root,
+            request = AgyLaunchRequest(continueSession = true),
+        )
+        assertTrue(resumePrompt.contains("Resume the interrupted"))
     }
 
     fun testProjectServiceRegistrationAndStateAggregation() {

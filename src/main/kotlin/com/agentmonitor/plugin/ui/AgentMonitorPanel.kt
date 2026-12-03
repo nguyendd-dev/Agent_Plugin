@@ -98,8 +98,9 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         lineWrap = true
         wrapStyleWord = true
         font = JBUI.Fonts.label()
-        emptyText.text = "Optional project instructions (leave empty to build automatically from PRD & Figma)"
+        emptyText.text = "Enter prompt or follow-up feedback (Ctrl+Enter to send; auto-clears after launch)"
         text = settings.state.lastCustomPrompt
+        installCtrlEnterShortcut(this)
     }
 
     // =========================================================================
@@ -138,8 +139,9 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         lineWrap = true
         wrapStyleWord = true
         font = JBUI.Fonts.label()
-        emptyText.text = "Describe what to change or reskin on this screen / feature..."
+        emptyText.text = "Describe what to change or follow-up feedback (Ctrl+Enter to send; auto-clears after launch)..."
         text = settings.state.lastScreenEditPrompt
+        installCtrlEnterShortcut(this)
     }
 
     private val modeTabs = JBTabbedPane().apply {
@@ -165,13 +167,40 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         addActionListener { handleSetupAgents() }
     }
 
+    // =========================================================================
+    // Prompt History Navigation (◀ Prev / Next ▶ / + New Chat)
+    // =========================================================================
+    private var historyCursor: Int = settings.state.promptHistory.size
+    private var draftPromptText: String = ""
+    private var selectedHistoryConversationId: String = ""
+
+    private val prevPromptButton = JButton("Prev", AllIconsCompat.prevIcon).apply {
+        toolTipText = "Load previous prompt & session from chat history so you can inspect or edit it"
+        addActionListener { navigateHistory(-1) }
+    }
+
+    private val nextPromptButton = JButton("Next", AllIconsCompat.nextIcon).apply {
+        toolTipText = "Move forward in chat history or return to the blank New Chat box"
+        addActionListener { navigateHistory(+1) }
+    }
+
+    private val newChatButton = JButton("New Chat", AllIconsCompat.newChatIcon).apply {
+        toolTipText = "Clear prompt and start a fresh conversation (disconnect from previous session context)"
+        addActionListener { handleNewChat() }
+    }
+
+    private val historyPositionLabel = JBLabel("New Chat").apply {
+        foreground = UIUtil.getContextHelpForeground()
+        font = JBUI.Fonts.smallFont()
+    }
+
     private val startAgyButton = JButton("Start Full Flow", AllIconsCompat.startIcon).apply {
-        toolTipText = "Start a new `agy` squad session using the active tab's inputs"
+        toolTipText = "Start a brand-new `agy` squad session using the active tab's inputs"
         addActionListener { handleStartAgy(continueSession = false) }
     }
 
-    private val continueButton = JButton("Continue", AllIconsCompat.continueIcon).apply {
-        toolTipText = "Resume the last interrupted/stopped `agy` session (--conversation / --continue)"
+    private val continueButton = JButton("Reply / Continue", AllIconsCompat.continueIcon).apply {
+        toolTipText = "Send follow-up feedback to the current Manager conversation (or resume if interrupted)"
         addActionListener { handleStartAgy(continueSession = true) }
     }
 
@@ -410,6 +439,22 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
             add(statusFeedbackLabel, BorderLayout.EAST)
         }
 
+        val historyLeft = JPanel(FlowLayout(FlowLayout.LEFT, 4, 0)).apply {
+            add(prevPromptButton)
+            add(nextPromptButton)
+            add(newChatButton)
+        }
+        val historyBar = JPanel(BorderLayout(8, 0)).apply {
+            border = JBUI.Borders.empty(2, 6, 2, 10)
+            add(historyLeft, BorderLayout.WEST)
+            add(historyPositionLabel, BorderLayout.EAST)
+        }
+
+        val topStack = JPanel(BorderLayout()).apply {
+            add(statusBar, BorderLayout.NORTH)
+            add(historyBar, BorderLayout.SOUTH)
+        }
+
         val leftButtons = JPanel(FlowLayout(FlowLayout.LEFT, 4, 0)).apply {
             add(startAgyButton)
             add(continueButton)
@@ -431,7 +476,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
 
         return JPanel(BorderLayout()).apply {
             border = JBUI.Borders.customLine(JBColor.border(), 0, 0, 1, 0)
-            add(statusBar, BorderLayout.NORTH)
+            add(topStack, BorderLayout.NORTH)
             add(modeTabs, BorderLayout.CENTER)
             add(toolbarRow, BorderLayout.SOUTH)
         }
@@ -615,6 +660,7 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
                 autoApproveTools = autoApproveCheckBox.isSelected,
                 reasoningEffort = selectedEffort,
                 continueSession = continueSession,
+                resumeConversationId = if (continueSession) selectedHistoryConversationId else "",
             )
         } else {
             AgyLaunchRequest(
@@ -626,10 +672,25 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
                 autoApproveTools = autoApproveCheckBox.isSelected,
                 reasoningEffort = selectedEffort,
                 continueSession = continueSession,
+                resumeConversationId = if (continueSession) selectedHistoryConversationId else "",
             )
         }
 
         monitorService.startAgy(request)
+
+        // Auto-clear prompt box after launching so user can immediately type follow-up refinements
+        // while the launched prompt is safely stored in history (accessible via ◀ Prev / Next ▶).
+        draftPromptText = ""
+        selectedHistoryConversationId = ""
+        if (isScreenMode) {
+            screenEditPromptArea.text = ""
+            settings.state.lastScreenEditPrompt = ""
+        } else {
+            fullCustomPromptArea.text = ""
+            settings.state.lastCustomPrompt = ""
+        }
+        historyCursor = monitorService.getPromptHistory().size
+        refreshHistoryControls()
     }
 
     private fun handleClear() {
@@ -653,12 +714,115 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
             lastScreenEditPrompt = ""
         }
 
+        draftPromptText = ""
+        selectedHistoryConversationId = ""
+        historyCursor = monitorService.getPromptHistory().size
         selectedAgentId = null
         lastRenderedAgentId = null
         lastRenderedLogCount = 0
         lastRenderedFirstTimestamp = -1L
         monitorService.clearAgents()
         statusFeedbackLabel.text = ""
+        refreshHistoryControls()
+    }
+
+    private fun installCtrlEnterShortcut(area: JBTextArea) {
+        area.addKeyListener(object : KeyAdapter() {
+            override fun keyPressed(e: KeyEvent) {
+                if (e.keyCode == KeyEvent.VK_ENTER && (e.isControlDown || e.isMetaDown)) {
+                    e.consume()
+                    if (!monitorService.isProcessRunning) {
+                        val useFollowUp = monitorService.hasResumableSession() || selectedHistoryConversationId.isNotBlank()
+                        handleStartAgy(continueSession = useFollowUp)
+                    }
+                }
+            }
+        })
+    }
+
+    private fun activePromptArea(): JBTextArea =
+        if (modeTabs.selectedIndex == 1) screenEditPromptArea else fullCustomPromptArea
+
+    private fun navigateHistory(delta: Int) {
+        val history = monitorService.getPromptHistory()
+        if (history.isEmpty()) {
+            historyCursor = 0
+            refreshHistoryControls()
+            return
+        }
+
+        // Save unsaved draft before leaving the blank "New Chat" slot
+        if (historyCursor >= history.size) {
+            draftPromptText = activePromptArea().text
+        }
+
+        val nextCursor = (historyCursor + delta).coerceIn(0, history.size)
+        if (nextCursor == historyCursor) return
+        historyCursor = nextCursor
+
+        if (historyCursor >= history.size) {
+            // Returned to the "New Chat" slot
+            selectedHistoryConversationId = ""
+            activePromptArea().text = draftPromptText
+        } else {
+            val entry = history[historyCursor]
+            selectedHistoryConversationId = entry.conversationId
+            val targetTab = entry.modeTab.coerceIn(0, 1)
+            if (modeTabs.selectedIndex != targetTab) {
+                modeTabs.selectedIndex = targetTab
+            }
+            if (targetTab == 1) {
+                targetScreenField.text = entry.targetScreen
+                screenFigmaNodeIdField.text = entry.figmaNodeId
+                screenFigmaUrlField.text = entry.figmaUrl
+                screenEditPromptArea.text = entry.promptText
+            } else {
+                prdField.text = entry.prdPath
+                fullFigmaUrlField.text = entry.figmaUrl
+                fullCustomPromptArea.text = entry.promptText
+            }
+        }
+        refreshHistoryControls()
+    }
+
+    private fun handleNewChat() {
+        draftPromptText = ""
+        selectedHistoryConversationId = ""
+        fullCustomPromptArea.text = ""
+        screenEditPromptArea.text = ""
+        settings.state.lastCustomPrompt = ""
+        settings.state.lastScreenEditPrompt = ""
+        historyCursor = monitorService.getPromptHistory().size
+        monitorService.startNewChatSession()
+        statusFeedbackLabel.text = "Ready for new chat"
+        refreshHistoryControls()
+    }
+
+    private fun refreshHistoryControls() {
+        val history = monitorService.getPromptHistory()
+        if (historyCursor > history.size) {
+            historyCursor = history.size
+        }
+        prevPromptButton.isEnabled = history.isNotEmpty() && historyCursor > 0
+        nextPromptButton.isEnabled = history.isNotEmpty() && historyCursor < history.size
+
+        historyPositionLabel.text = if (history.isEmpty()) {
+            "New Chat"
+        } else if (historyCursor >= history.size) {
+            if (monitorService.hasResumableSession()) {
+                "New / Follow-up (${history.size} saved)"
+            } else {
+                "New Chat (${history.size} saved)"
+            }
+        } else {
+            val entry = history[historyCursor]
+            val tag = if (entry.isFollowUp) "Follow-up" else "Chat"
+            "$tag ${historyCursor + 1} / ${history.size}"
+        }
+
+        val hasSession = monitorService.hasResumableSession() || selectedHistoryConversationId.isNotBlank()
+        continueButton.isEnabled = !monitorService.isProcessRunning && hasSession
+        continueButton.text = if (hasSession) "Reply / Continue" else "Continue"
     }
 
     private fun applySquadSnapshot(
@@ -675,8 +839,8 @@ class AgentMonitorPanel(private val project: Project) : JBPanel<AgentMonitorPane
         }
 
         stopButton.isEnabled = processRunning
-        continueButton.isEnabled = !processRunning
         updateStartButtonLabel(processRunning)
+        refreshHistoryControls()
 
         val previousSelection = selectedAgentId ?: agentList.selectedValue?.agentId
         agentListModel.clear()

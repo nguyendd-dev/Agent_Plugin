@@ -172,6 +172,8 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
             cleanRequest
         }
 
+        appendPromptHistoryEntry(settings, resolvedRequest)
+
         ApplicationManager.getApplication()?.invokeLater({
             if (!project.isDisposed) project.save()
         }, ModalityState.nonModal())
@@ -297,10 +299,72 @@ class AgentMonitorProjectService(private val project: Project) : Disposable {
         }.getOrDefault("")
     }
 
+    private fun appendPromptHistoryEntry(
+        settings: AgentMonitorSettings.State,
+        request: AgyLaunchRequest,
+    ) {
+        val isScreenMode = request.targetScreenOrClass.isNotEmpty() || request.figmaNodeId.isNotEmpty()
+        val entry = AgentMonitorSettings.PromptHistoryEntry(
+            timestamp = System.currentTimeMillis(),
+            modeTab = if (isScreenMode) 1 else 0,
+            prdPath = request.prdPath,
+            targetScreen = request.targetScreenOrClass,
+            figmaUrl = request.figmaUrl,
+            figmaNodeId = request.figmaNodeId,
+            promptText = request.customPrompt,
+            conversationId = request.resumeConversationId,
+            isFollowUp = request.continueSession,
+        )
+        val last = settings.promptHistory.lastOrNull()
+        val isDuplicate = last != null &&
+            last.modeTab == entry.modeTab &&
+            last.prdPath == entry.prdPath &&
+            last.targetScreen == entry.targetScreen &&
+            last.figmaUrl == entry.figmaUrl &&
+            last.figmaNodeId == entry.figmaNodeId &&
+            last.promptText == entry.promptText &&
+            last.isFollowUp == entry.isFollowUp
+        if (!isDuplicate) {
+            settings.promptHistory.add(entry)
+            while (settings.promptHistory.size > AgentMonitorSettings.MAX_PROMPT_HISTORY) {
+                settings.promptHistory.removeAt(0)
+            }
+        }
+    }
+
+    fun getPromptHistory(): List<AgentMonitorSettings.PromptHistoryEntry> =
+        AgentMonitorSettings.getInstance(project).state.promptHistory.toList()
+
+    fun hasResumableSession(): Boolean {
+        val state = AgentMonitorSettings.getInstance(project).state
+        return state.lastManagerConversationId.isNotBlank() || readPersistedConversationId().isNotBlank()
+    }
+
+    fun startNewChatSession() {
+        val state = AgentMonitorSettings.getInstance(project).state
+        state.lastManagerConversationId = ""
+        val basePath = project.basePath
+        if (basePath != null) {
+            runCatching { Files.deleteIfExists(Path.of(basePath, ".agents", ".last-conversation-id")) }
+        }
+        notifyListenersOnEdt(immediate = true)
+    }
+
+    fun clearPromptHistory() {
+        AgentMonitorSettings.getInstance(project).state.promptHistory.clear()
+        startNewChatSession()
+    }
+
     fun recordEvent(event: AgentEvent) {
         if (event.role == AgentRole.MANAGER && event.conversationId.isNotBlank()) {
             val convId = event.conversationId.trim()
-            AgentMonitorSettings.getInstance(project).state.lastManagerConversationId = convId
+            val state = AgentMonitorSettings.getInstance(project).state
+            state.lastManagerConversationId = convId
+            state.promptHistory.lastOrNull()?.let { latest ->
+                if (latest.conversationId.isBlank()) {
+                    latest.conversationId = convId
+                }
+            }
             persistConversationIdToDisk(convId)
         }
         val normalizedFilePath = normalizeProjectPath(event.filePath)
